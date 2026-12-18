@@ -50,6 +50,18 @@ Tu dois entendre la réponse affichée. La voix de synthèse sert à tester le b
 
 Pour comparer à ChatGPT, pose les deux mêmes questions sur une photo non sensible, puis compare la justesse, la prudence et le temps de réponse.
 
+### Test avancé : est-ce que Kubiko se sert encore de la photo ?
+
+La question « Et ça sert à quoi ? » peut être résolue avec la première réponse écrite. Pour vérifier le contexte **visuel** :
+
+1. Pose une étiquette fictive **K7** à côté de l’objet et prends une photo. Demande « Quel est l’objet ? Ne mentionne pas l’étiquette. » Puis, sans renvoyer de photo manuellement : « Quel code est écrit à côté de l’objet ? » Attendu : **K7**.
+2. Prends la même photo avec l’étiquette **M2** et relance le script avec cette nouvelle image. Répète les deux questions. Attendu : **M2**, pas K7.
+3. Rejoue avec l’étiquette complètement cachée. Attendu : « Je ne peux pas lire le code », sans inventer de valeur.
+
+Si le premier tour révèle quand même le code, l’essai ne teste pas le rappel visuel : recommence. Le script ne reprend pas une photo ; il renvoie l’image du premier tour avec l’historique à chaque appel.
+
+بالدارجة: بدّل غير الكود فالتصويرة وشوف واش الجواب كيتبدّل معاه، وإلا ما بانش الكود خاصّو يقول ما قريتوش.
+
 ## Dépannage
 
 - `Connection refused` : vérifie que le service Ollama est lancé (`ollama list`).
