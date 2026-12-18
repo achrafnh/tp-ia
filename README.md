@@ -1,5 +1,7 @@
 # Parcours AI Platform & GenAI Architect
 
+**Auteur : [Achraf Nhaila](https://github.com/achrafnh)**
+
 - [Catalogue des TP et critères de validation](labs/README.md)
 - [Premier TP : tokenisation](test-tokenisation.py)
 
