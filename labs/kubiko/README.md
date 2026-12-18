@@ -1,5 +1,7 @@
 # TP 01 · Kubiko : conversation avec une photo
 
+**Auteur : [Achraf Nhaila](https://github.com/achrafnh)**
+
 **Objectif (30–45 min).** Faire identifier un objet sur une photo, poser une question de suivi, puis faire lire la réponse. Tu réutilises Ollama et Python : cette fois, ton programme garde l’historique. Aucun modèle n’est entraîné.
 
 `photo + question → Python → Ollama → réponse → emoji / voix`
