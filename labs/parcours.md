@@ -1,5 +1,7 @@
 # Suite du parcours : projets et preuves attendues
 
+**Auteur : [Achraf Nhaila](https://github.com/achrafnh)**
+
 Les deux [TP prêts à lancer](README.md) sont Kubiko et l’agent Jenkins → GitLab CI. Les projets ci-dessous sont la suite du parcours, pas des TP déjà implémentés. Ne démarre pas tous les outils à la fois.
 
 | Projet | À construire | Preuve de validation |
