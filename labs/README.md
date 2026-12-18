@@ -13,6 +13,8 @@ Ces deux TP partagent le même principe : **le modèle propose, le code encadre 
 
 بالدارجة: الموديل كيقترح، والبرنامج هو اللي كيتأكّد قبل ما يقبل النتيجة.
 
+[Voir les dix projets suivants et leurs critères de validation](parcours.md).
+
 ## Journal de validation
 
 Pour chaque séance de 45–60 minutes, conserve les commandes, un cas qui réussit, un cas limite et ce qui reste à vérifier. Ne publie pas les photos privées, les jetons, les fichiers de configuration internes ni les sorties qui les contiennent.
