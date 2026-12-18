@@ -2,6 +2,15 @@
 
 **Auteur : [Achraf Nhaila](https://github.com/achrafnh)**
 
+**Lecture automatique avec Piper**
+
+```bash
+cd ~/tp-ia-labs/labs/kubiko
+python3 kubiko.py objet.jpg --piper reponse.wav --play
+```
+
+Avec la voix `fr_FR-siwis-medium` installée dans `~/kubiko-voix`, Kubiko écrit chaque réponse dans `reponse.wav` et la lit avec `paplay`. Sans `--play`, le WAV est disponible pour une écoute manuelle. Si `paplay` est absent ou échoue, Kubiko affiche un message, garde le texte et le WAV, et poursuit la conversation.
+
 **Objectif (30–45 min).** Faire identifier un objet sur une photo, poser une question de suivi, puis faire lire la réponse. Tu réutilises Ollama et Python : cette fois, ton programme garde l’historique. Aucun modèle n’est entraîné.
 
 `photo + question → Python → Ollama → réponse → emoji / voix`
