@@ -1,5 +1,7 @@
 # TP 02 · Agent de migration Jenkins → GitLab CI
 
+**Auteur : [Achraf Nhaila](https://github.com/achrafnh)**
+
 **Objectif (45 min)** : produire un brouillon CI et un rapport sans inventer ni retirer de contrôle de sécurité. Prérequis : Python 3, bases Jenkins et GitLab CI. Pas de serveur Jenkins, de compte GitLab ou de jeton.
 
 **Pourquoi un agent ?** Le LLM propose quelle règle consulter. Python autorise l’appel, cherche dans un catalogue approuvé et décide s’il peut émettre un brouillon. Le compilateur du TP accepte volontairement une seule forme de Jenkinsfile fictif ; ce n’est pas un parseur Groovy. L’agent Jenkins (`agent any`) est l’environnement qui exécute la pipeline, pas l’agent IA.
