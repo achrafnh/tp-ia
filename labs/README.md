@@ -1,5 +1,7 @@
 # Travaux pratiques IA
 
+**Auteur : [Achraf Nhaila](https://github.com/achrafnh)**
+
 Ce dossier complète le [TP de tokenisation](../test-tokenisation.py). Aucun exercice ne nécessite un compte d’entreprise, des données réelles ou un accès à un environnement professionnel.
 
 ## Par où commencer ?
