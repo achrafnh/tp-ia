@@ -60,6 +60,17 @@ class LiveCamera:
             )
             return changed and not self.closed
 
+    def start_audio(self, command):
+        """Démarre un processus audio en flux (arecord PCM) suivi par close()."""
+        with self._changed:
+            if self.closed:
+                raise CameraClosed
+            process = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            )
+            self._audio_process = process
+            return process
+
     def run_audio(self, command, *, input=None, encoding=None, stdin=None, timeout=None, check=False,
                   stderr=None, env=None):
         with self._changed:

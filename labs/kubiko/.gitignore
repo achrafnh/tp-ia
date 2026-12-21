@@ -4,3 +4,5 @@
 *.webp
 *.wav
 __pycache__/
+benchmark-*.json
+*.jsonl

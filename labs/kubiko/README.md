@@ -59,7 +59,13 @@ Configuration disponible, avec priorité CLI > environnement > défaut :
 | Contexte Ollama | `KUBIKO_NUM_CTX` | `--num-ctx` | `8192` |
 | Tokens de réponse hors rédaction | `KUBIKO_NUM_PREDICT` | `--num-predict` | `192` |
 | Maintien chargé par Ollama | `KUBIKO_KEEP_ALIVE` | `--keep-alive` | `10m` |
-| Affichage de la route choisie | `KUBIKO_DEBUG=1` | — | désactivé |
+| Affichage route + timings | `KUBIKO_DEBUG=1` | — | désactivé |
+| Timeout Ollama (s) | `KUBIKO_OLLAMA_TIMEOUT` | `--ollama-timeout` | `180` |
+| Arrêt sur silence | `KUBIKO_VAD=0` pour désactiver | `--no-vad` | activé |
+| Silence d’arrêt (ms) | `KUBIKO_SILENCE_MS` | `--silence-ms` | `800` |
+| Durée max question (s) | `KUBIKO_RECORD_MAX_SECONDS` | `--record-max-seconds` | `12` |
+| Seuil de parole VAD (RMS) | `KUBIKO_VAD_THRESHOLD` | — | `0.02` |
+| Timings JSONL (sans contenu) | `KUBIKO_TIMINGS_JSONL=timings.jsonl` | — | désactivé |
 
 Une demande de rédaction explicite garde une limite plus large (`700` tokens minimum) pour ne pas tronquer un brouillon. Le script vérifie que chaque modèle demandé est installé localement et refuse un modèle distant ; il ne télécharge rien.
 
@@ -119,9 +125,18 @@ Tests hors ligne du routeur et du benchmark, sans Ollama, réseau, micro ni cam�
 
 ```bash
 cd ~/tp-ia-labs/labs/kubiko
-python3 -m py_compile kubiko.py benchmark.py test_kubiko_latency.py
-python3 -m unittest -v test_kubiko_latency.py
+python3 -m py_compile kubiko.py benchmark.py camera_live.py test_kubiko_latency.py test_kubiko_voice.py
+python3 -m unittest -v test_kubiko_latency.py test_kubiko_voice.py
 ```
+
+### Voix : cascade actuelle et pistes
+
+L’architecture voix actuelle est une **cascade** : Whisper (transcription locale) → LLM texte/vision → Piper par phrase. C’est le bon choix pour Kubiko : elle garde le contrôle du texte, la vision, les outils déterministes et le fonctionnement hors ligne. Piper, une fois chargé, n’est pas le goulot principal ; c’est le temps avant la première phrase du LLM. Deux améliorations sont donc actives sur cette branche : la première **clause** assez longue (virgule, deux-points) part en synthèse sans attendre le point final, et le texte est normalisé pour la voix (Markdown/emoji retirés, abréviations et unités développées) sans changer le texte affiché.
+
+Pistes TTS à benchmarker ensuite sur le ThinkPad, derrière la même interface, en mesurant premier son et naturel en français/darija : **Pocket TTS** de Kyutai (environ 100M de paramètres, CPU, français, streaming), **Kokoro** voix `ff_siwis` (82M, plus naturel, premier son plus lent), puis **Qwen3-TTS** ou **Kyutai TTS 1.6B** (plus lourds, orientés GPU). Le speech-to-speech natif type **Moshi** (environ 200 ms) est écarté pour la V1 : modèle 7B pour vrai GPU, surtout anglais, sans vision ni outils.
+
+L’enregistrement micro s’arrête désormais sur **silence** (800 ms par défaut, max 12 s, aucune parole abandonnée après 6 s) au lieu des 5 s fixes ; `--no-vad` restaure l’ancien comportement. Si l’arrêt coupe tes fins de phrase, augmente `--silence-ms` (par exemple `1200`) ; s’il ne s’arrête jamais dans une pièce bruyante, augmente `KUBIKO_VAD_THRESHOLD` (par exemple `0.04`). Avec `KUBIKO_DEBUG=1`, chaque tour affiche les timings depuis la fin de parole : transcription, premier token, première clause TTS, premier son. `KUBIKO_TIMINGS_JSONL=timings.jsonl` les enregistre en local, sans question ni réponse.
+
 
 ## Tester la branche `orbite/kubiko-latence`
 
@@ -277,8 +292,8 @@ Aucun Ollama, réseau, micro ni caméra n’est nécessaire pour cette étape :
 
 ```bash
 cd ~/tp-ia-labs/labs/kubiko
-python3 -m py_compile kubiko.py benchmark.py test_kubiko_latency.py
-python3 -m unittest -v test_kubiko_latency.py
+python3 -m py_compile kubiko.py benchmark.py camera_live.py test_kubiko_latency.py test_kubiko_voice.py
+python3 -m unittest -v test_kubiko_latency.py test_kubiko_voice.py
 python3 kubiko.py --help
 python3 benchmark.py --help
 ```
@@ -365,7 +380,9 @@ KUBIKO_DEBUG=1 \
   --text-model qwen3:1.7b --vision-model qwen3-vl:2b-instruct
 ```
 
-Avec `KUBIKO_DEBUG=1`, chaque question affiche une ligne du type `Route text · <modèle> · <raison>` ou `Route vision · <modèle> · <raison>`. C’est cette ligne qui prouve quelle route a été prise. Au prompt, appuie sur **Entrée** pour parler après le bip, ou tape la question au clavier. **Ctrl+D** ferme la session en mode micro.
+Avec `KUBIKO_DEBUG=1`, chaque question affiche une ligne du type `Route text · <modèle> · <raison>` ou `Route vision · <modèle> · <raison>`, puis une ligne `Timings` (secondes depuis la fin de parole : transcription, premier token, première clause TTS, premier son). Au prompt, appuie sur **Entrée** pour parler après le bip : l’enregistrement s’arrête tout seul après 800 ms de silence (max 12 s). Vérifie qu’il ne coupe pas tes fins de phrase et qu’une question courte ne dure plus 5 s. En cas de coupure, relance avec `--silence-ms 1200` ; pour comparer avec l’ancien comportement, `--no-vad` (5 s fixes). **Ctrl+C** interrompt une génération sans fermer la session, **Ctrl+D** ferme la session en mode micro.
+
+Pour garder les mesures d’une session de test, ajoute `KUBIKO_TIMINGS_JSONL=timings.jsonl` devant la commande : une ligne JSON par tour, route/modèle/images/durées, aucun contenu de conversation. Le fichier est ignoré par Git.
 
 ### Étape 7 — Scénario manuel pas à pas
 
@@ -396,6 +413,9 @@ Rapporte ces éléments, même partiels, avant toute décision de merge :
 - [ ] Routes affichées par `KUBIKO_DEBUG=1` pour les étapes 1 à 5 du scénario, et délai ressenti jusqu’au premier son.
 - [ ] Alternance texte → vision → texte : rechargement/swap observé ou non, délai au premier son après changement.
 - [ ] Qualité français et darija, hallucinations éventuelles, réponses trop longues pour la voix.
+- [ ] Arrêt sur silence : question courte sans attendre 5 s, fins de phrase non coupées (sinon valeur `--silence-ms` nécessaire), pièce bruyante ou non.
+- [ ] Lignes `Timings` de `KUBIKO_DEBUG=1` (ou `timings.jsonl`) pour texte et vision : transcription, premier token, première clause, premier son.
+- [ ] Voix Piper : première clause entendue avant la fin de la réponse, prononciation des nombres/unités/abréviations, coupures de prosodie éventuelles.
 - [ ] Toute erreur exacte : modèle absent, micro, Piper, transcription vide, timeout.
 
 Les fichiers `benchmark-texte.json` et `benchmark-vision.json` contiennent le rapport complet : garde-les pour les partager ou les relire, sans les committer avec des données sensibles.
@@ -406,7 +426,8 @@ Les fichiers `benchmark-texte.json` et `benchmark-vision.json` contiennent le ra
 - **Qwen « thinking »** : si le modèle texte produit une phase de réflexion visible ou lente avant de répondre, note-le avec le temps avant premier texte. Il faudra alors choisir un tag instruct/non-thinking disponible plutôt que forcer ce tag.
 - **Micro ou Piper** : vérifie `which arecord paplay`, le venv `~/kubiko-micro/.venv` et la voix dans `~/kubiko-voix`. Sans micro, tape les questions au clavier : le routage et les lignes `Route ...` restent testables. Si Piper échoue, le texte et le WAV sont conservés ; note le message exact.
 - **Modèle en CPU seulement** : si `ollama ps` et les logs montrent un repli CPU, les chiffres ne jugent pas la Radeon 860M. Note-le tel quel ; l’activation Vulkan/ROCm sera un chantier séparé, pas un réglage à improviser pendant le benchmark.
-- **`Connection refused`** : vérifie qu’Ollama tourne avec `ollama list` avant de relancer Kubiko ou le benchmark.
+- **`Connection refused`** : vérifie qu’Ollama tourne avec `ollama list` avant de relancer Kubiko ou le benchmark. Les erreurs Ollama indiquent désormais l’action : démarrage, `ollama pull <modèle>` si absent, ou `ollama ps` en cas de timeout.
+- **Enregistrement coupé trop tôt / jamais arrêté** : ajuste `--silence-ms` (plus grand si coupé) ou `KUBIKO_VAD_THRESHOLD` (plus grand si le bruit de fond empêche l’arrêt) ; `--no-vad` revient aux 5 s fixes.
 
 ## Prérequis
 

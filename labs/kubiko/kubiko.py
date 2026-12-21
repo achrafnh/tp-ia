@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Kubiko, assistant personnel en français. Tape /aide pour voir les outils."""
 import argparse
+import array
 import base64
 import json
 import math
@@ -15,7 +16,7 @@ import time
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import lru_cache
 from http.client import HTTPConnection, HTTPException
@@ -43,6 +44,7 @@ class ModelConfig:
     num_ctx: int = DEFAULT_NUM_CTX
     num_predict: int = DEFAULT_NUM_PREDICT
     keep_alive: str | int = DEFAULT_KEEP_ALIVE
+    ollama_timeout: int = 180
 
 
 def _positive_int(value, name):
@@ -68,7 +70,7 @@ def _keep_alive(value):
 
 
 def resolve_config(env=None, *, model=None, text_model=None, vision_model=None,
-                   num_ctx=None, num_predict=None, keep_alive=None):
+                   num_ctx=None, num_predict=None, keep_alive=None, ollama_timeout=None):
     """Résout la configuration : CLI > variables d’environnement > Gemma par défaut.
 
     ``KUBIKO_MODEL`` (ou ``--model``) règle les deux routes, sauf si un modèle
@@ -89,6 +91,10 @@ def resolve_config(env=None, *, model=None, text_model=None, vision_model=None,
         ),
         keep_alive=_keep_alive(
             keep_alive if keep_alive is not None else env.get("KUBIKO_KEEP_ALIVE", DEFAULT_KEEP_ALIVE)
+        ),
+        ollama_timeout=_positive_int(
+            ollama_timeout if ollama_timeout is not None else env.get("KUBIKO_OLLAMA_TIMEOUT", 180),
+            "ollama_timeout",
         ),
     )
 
@@ -116,12 +122,199 @@ VISION = (
 )
 
 
+class OllamaError(ValueError):
+    """Erreur Ollama avec une action corrective lisible par l’utilisateur."""
+
+
+_EMOJI = re.compile(
+    "[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D]+"
+)
+_SPEECH_REPLACEMENTS = [
+    (re.compile(r"https?://\S+"), "lien"),
+    (re.compile(r"\[([^\]]+)\]\([^)]*\)"), r"\1"),          # lien Markdown -> libellé
+    (re.compile(r"[*_`#>]+"), " "),                          # emphase/titres Markdown
+    (re.compile(r"(?m)^\s*[-•]\s+"), ""),                   # puces
+    (re.compile(r"\bM\.\s"), "Monsieur "),
+    (re.compile(r"\bMme\.?\s"), "Madame "),
+    (re.compile(r"\bMlle\.?\s"), "Mademoiselle "),
+    (re.compile(r"\bDr\.?\s"), "Docteur "),
+    (re.compile(r"\bPr\.?\s"), "Professeur "),
+    (re.compile(r"\bex\.\s"), "par exemple "),
+    (re.compile(r"\bcf\.\s"), "voir "),
+    (re.compile(r"\betc\."), "et cetera"),
+    (re.compile(r"\bn[°º]\s*"), "numéro "),
+    (re.compile(r"\b1er\b"), "premier"),
+    (re.compile(r"\b1re\b"), "première"),
+    (re.compile(r"(\d)\s*°C\b"), r"\1 degrés"),
+    (re.compile(r"(\d)\s*%"), r"\1 pour cent"),
+    (re.compile(r"(\d)\s*€"), r"\1 euros"),
+    (re.compile(r"(\d)\s*\$\b"), r"\1 dollars"),
+    (re.compile(r"(\d)\s*km/h\b"), r"\1 kilomètres heure"),
+    (re.compile(r"\b(\d{1,2})h(\d{2})\b"), r"\1 heures \2"),
+    (re.compile(r"\b(\d{1,2})h\b"), r"\1 heures"),
+    (re.compile(r"\s+"), " "),
+]
+
+
+def normalize_for_speech(text):
+    """Prépare un texte pour la voix sans modifier le texte affiché.
+
+    Retire Markdown et emoji, développe les abréviations et unités courantes.
+    Volontairement conservateur : les nombres restent en chiffres, que Piper
+    prononce, plutôt qu’une conversion en lettres approximative.
+    """
+    spoken = _EMOJI.sub(" ", text or "")
+    for pattern, replacement in _SPEECH_REPLACEMENTS:
+        spoken = pattern.sub(replacement, spoken)
+    return spoken.strip()
+
+
+CLAUSE_END = re.compile(r"[,;:—–](?=\s|$)")
+MIN_FIRST_CHUNK = 45
+
+
+def first_speech_chunk(answer, min_chars=MIN_FIRST_CHUNK):
+    """Premier morceau prononçable d’une réponse en cours de génération.
+
+    Une phrase complète part dès qu’elle existe. Sinon, une clause assez
+    longue (virgule, deux-points, tiret) part sans attendre le point final :
+    c’est le principal gain de latence perçue quand le LLM écrit lentement.
+    Renvoie ``None`` s’il faut encore attendre des tokens.
+    """
+    for boundary in SENTENCE_END.finditer(answer):
+        sentence = answer[:boundary.end()].strip()
+        partial_number = boundary.end() == len(answer) and re.search(r"\d\.$", sentence)
+        if sentence and not partial_number and not ABBREVIATION.search(sentence):
+            return sentence
+    for boundary in CLAUSE_END.finditer(answer):
+        clause = answer[:boundary.end()].strip()
+        # Ne pas couper un nombre décimal ni une clause trop courte, qui
+        # hacherait la prosodie sans gagner de temps.
+        if len(clause) >= min_chars and not re.search(r"\d[.,]$", clause):
+            return clause
+    return None
+
+
+@dataclass(frozen=True)
+class RecordConfig:
+    """Enregistrement micro : arrêt sur silence, bornes de sécurité."""
+
+    vad: bool = True
+    max_seconds: float = 12.0
+    silence_ms: int = 800
+    no_speech_seconds: float = 6.0
+    threshold: float = 0.02  # RMS normalisé (0..1) au-dessus duquel on parle
+    fixed_seconds: float = RECORD_SECONDS
+
+
+def resolve_record_config(env=None, *, vad=None, max_seconds=None, silence_ms=None):
+    env = os.environ if env is None else env
+    if vad is None:
+        vad = env.get("KUBIKO_VAD", "1") != "0"
+    return RecordConfig(
+        vad=vad,
+        max_seconds=float(max_seconds if max_seconds is not None
+                          else env.get("KUBIKO_RECORD_MAX_SECONDS", 12)),
+        silence_ms=int(silence_ms if silence_ms is not None
+                       else env.get("KUBIKO_SILENCE_MS", 800)),
+        threshold=float(env.get("KUBIKO_VAD_THRESHOLD", 0.02)),
+    )
+
+
+class SilenceDetector:
+    """Logique pure d’arrêt sur silence, testable sans micro.
+
+    On lui donne le RMS normalisé de chaque trame et sa durée. Il demande
+    l’arrêt quand la parole a commencé puis qu’un silence assez long suit,
+    ou quand aucune parole n’est venue dans le délai imparti.
+    """
+
+    def __init__(self, config):
+        self.config = config
+        self.elapsed = 0.0
+        self.speech_started_at = None
+        self.last_speech_at = None
+        self._loud_frames = 0
+
+    def feed(self, rms, frame_seconds):
+        """Renvoie True quand il faut arrêter l’enregistrement."""
+        self.elapsed += frame_seconds
+        if rms >= self.config.threshold:
+            self._loud_frames += 1
+            if self._loud_frames >= 3:  # ~60 ms : évite les clics isolés
+                if self.speech_started_at is None:
+                    self.speech_started_at = self.elapsed
+                self.last_speech_at = self.elapsed
+        else:
+            self._loud_frames = 0
+        if self.elapsed >= self.config.max_seconds:
+            return True
+        if self.speech_started_at is None:
+            return self.elapsed >= self.config.no_speech_seconds
+        silence = self.elapsed - self.last_speech_at
+        return silence * 1000 >= self.config.silence_ms and self.elapsed >= 1.2
+
+
+def pcm_rms(frame):
+    """RMS normalisé (0..1) d’une trame PCM 16 bits petit-boutiste."""
+    samples = array.array("h")
+    samples.frombytes(frame[:len(frame) - len(frame) % 2])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    if not samples:
+        return 0.0
+    return math.sqrt(sum(s * s for s in samples) / len(samples)) / 32768
+
+
+@dataclass
+class TurnTimings:
+    """Durées d’un tour, sans aucun contenu de conversation."""
+
+    marks: dict = field(default_factory=dict)
+    route: str = ""
+    model: str = ""
+    images: int = 0
+
+    def mark(self, name, when=None):
+        self.marks.setdefault(name, time.monotonic() if when is None else when)
+
+    def durations(self):
+        """Secondes depuis la fin de parole (ou le début du tour)."""
+        origin = self.marks.get("speech_end", self.marks.get("turn_start"))
+        if origin is None:
+            return {}
+        return {
+            name: round(when - origin, 3)
+            for name, when in self.marks.items() if name != "speech_end"
+        }
+
+    def summary(self):
+        parts = [f"{name} {value:.2f} s" for name, value in self.durations().items()]
+        return " · ".join(parts)
+
+    def append_jsonl(self, path):
+        record = {
+            "at": datetime.now().isoformat(timespec="seconds"),
+            "route": self.route, "model": self.model, "images": self.images,
+            "durations_s": self.durations(),
+        }
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
 def ollama_request(connection, path, body):
     connection.request("POST", path, body=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     response = connection.getresponse()
     if response.status != 200:
         with response:
-            raise ValueError(f"HTTP {response.status} ({response.read(4096).decode(errors='replace')})")
+            detail = response.read(4096).decode(errors="replace").strip()
+        model = body.get("model", "?")
+        if response.status == 404:
+            raise OllamaError(
+                f"Modèle {model} introuvable dans Ollama. "
+                f"Vérifie avec « ollama list », puis « ollama pull {model} » si tu acceptes le téléchargement."
+            )
+        raise OllamaError(f"Ollama a répondu HTTP {response.status} : {detail}")
     return response
 
 
@@ -129,7 +322,7 @@ _VERIFIED_LOCAL_MODELS = set()
 
 
 def ask(messages, on_first_sentence=None, *, schema=None, on_text=None,
-        model=None, config=None, num_predict=None):
+        model=None, config=None, num_predict=None, on_first_token=None):
     """Appelle Ollama en local avec le modèle de la route choisie.
 
     Sans ``model`` ni ``config``, le comportement historique est conservé :
@@ -137,62 +330,72 @@ def ask(messages, on_first_sentence=None, *, schema=None, on_text=None,
     """
     config = config or resolve_config()
     selected_model = model or config.text_model
-    # Une connexion directe à l'adresse littérale ignore les proxys et ne suit aucune redirection.
-    with closing(HTTPConnection("127.0.0.1", 11434, timeout=180)) as connection:
-        if selected_model not in _VERIFIED_LOCAL_MODELS:
-            with ollama_request(connection, "/api/show", {"model": selected_model}) as response:
-                model_info = json.load(response)
-            if model_info.get("remote_host") or model_info.get("remote_model") or not model_info.get("model_info"):
-                raise ValueError(f"Le modèle {selected_model} doit être installé localement.")
-            _VERIFIED_LOCAL_MODELS.add(selected_model)
+    try:
+        # Une connexion directe à l'adresse littérale ignore les proxys et ne suit aucune redirection.
+        with closing(HTTPConnection("127.0.0.1", 11434, timeout=config.ollama_timeout)) as connection:
+            if selected_model not in _VERIFIED_LOCAL_MODELS:
+                with ollama_request(connection, "/api/show", {"model": selected_model}) as response:
+                    model_info = json.load(response)
+                if model_info.get("remote_host") or model_info.get("remote_model") or not model_info.get("model_info"):
+                    raise OllamaError(f"Le modèle {selected_model} doit être installé localement (ollama pull {selected_model}).")
+                _VERIFIED_LOCAL_MODELS.add(selected_model)
 
-        first_sent = False
-        answer = ""
-        body = {
-            "model": selected_model,
-            "stream": True,
-            "messages": messages,
-            "keep_alive": config.keep_alive,
-            "options": {
-                "num_ctx": config.num_ctx,
-                "num_predict": config.num_predict if num_predict is None else num_predict,
-            },
-        }
-        if schema:
-            body["format"] = schema
-            body["options"].update(
-                temperature=0,
-                num_predict=max(350, config.num_predict if num_predict is None else num_predict),
-            )
-        with ollama_request(connection, "/api/chat", body) as response:
-            for line in response:
-                if not line.strip():
-                    continue
-                event = json.loads(line)
-                if event.get("error"):
-                    raise ValueError(event["error"])
-                chunk = event.get("message", {}).get("content", "")
-                answer += chunk
-                if on_text and chunk:
-                    on_text(chunk)
-                if on_first_sentence and not first_sent:
-                    for boundary in SENTENCE_END.finditer(answer):
-                        sentence = answer[:boundary.end()].strip()
-                        partial_number = boundary.end() == len(answer) and re.search(r"\d\.$", sentence)
-                        if sentence and not partial_number and not ABBREVIATION.search(sentence):
-                            on_first_sentence(sentence)
+            first_sent = False
+            answer = ""
+            body = {
+                "model": selected_model,
+                "stream": True,
+                "messages": messages,
+                "keep_alive": config.keep_alive,
+                "options": {
+                    "num_ctx": config.num_ctx,
+                    "num_predict": config.num_predict if num_predict is None else num_predict,
+                },
+            }
+            if schema:
+                body["format"] = schema
+                body["options"].update(
+                    temperature=0,
+                    num_predict=max(350, config.num_predict if num_predict is None else num_predict),
+                )
+            with ollama_request(connection, "/api/chat", body) as response:
+                for line in response:
+                    if not line.strip():
+                        continue
+                    event = json.loads(line)
+                    if event.get("error"):
+                        raise OllamaError(str(event["error"]))
+                    chunk = event.get("message", {}).get("content", "")
+                    if chunk and not answer and on_first_token:
+                        on_first_token()
+                    answer += chunk
+                    if on_text and chunk:
+                        on_text(chunk)
+                    if on_first_sentence and not first_sent:
+                        chunk_to_say = first_speech_chunk(answer)
+                        if chunk_to_say:
+                            on_first_sentence(chunk_to_say)
                             first_sent = True
-                            break
-                if event.get("done"):
-                    break
-            else:
-                raise ValueError("Le flux Ollama s’est interrompu.")
-        answer = answer.strip()
-        if not answer:
-            raise ValueError("Le modèle n’a pas renvoyé de texte.")
-        if on_first_sentence and not first_sent:
-            on_first_sentence(answer)
-        return answer
+                    if event.get("done"):
+                        break
+                else:
+                    raise OllamaError("Le flux Ollama s’est interrompu avant la fin de la réponse.")
+            answer = answer.strip()
+            if not answer:
+                raise OllamaError("Le modèle n’a pas renvoyé de texte. Réessaie avec une question plus courte.")
+            if on_first_sentence and not first_sent:
+                on_first_sentence(answer)
+            return answer
+    except (ConnectionRefusedError, ConnectionResetError) as error:
+        raise OllamaError(
+            "Ollama injoignable sur 127.0.0.1:11434. Démarre-le (« ollama serve » ou le service "
+            "Kubuntu), vérifie avec « ollama list », puis réessaie."
+        ) from error
+    except TimeoutError as error:
+        raise OllamaError(
+            f"Ollama n’a pas répondu en {config.ollama_timeout} s (modèle {selected_model}). "
+            "Vérifie « ollama ps » : chargement, CPU seul ou modèle trop gros pour la machine."
+        ) from error
 
 
 def write_piper_wav(answer, output, run_audio=subprocess.run):
@@ -200,7 +403,7 @@ def write_piper_wav(answer, output, run_audio=subprocess.run):
         wav = Path(directory) / "reponse.wav"
         run_audio(
             [PIPER_DIR / ".venv/bin/piper", "--model", PIPER_VOICE, "--output-file", wav],
-            input=answer + "\n",
+            input=normalize_for_speech(answer) + "\n",
             encoding="utf-8",
             check=True,
         )
@@ -269,8 +472,16 @@ def preload_piper():
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8",
     ) as process:
         def synthesize(text, output):
-            process.stdin.write(json.dumps([text, str(output)]) + "\n")
-            process.stdin.flush()
+            if process.poll() is not None:
+                raise OSError(
+                    f"Le moteur Piper s’est arrêté (code {process.returncode}). "
+                    f"Vérifie la voix {PIPER_VOICE} et le venv {PIPER_DIR / '.venv'}."
+                )
+            try:
+                process.stdin.write(json.dumps([normalize_for_speech(text), str(output)]) + "\n")
+                process.stdin.flush()
+            except BrokenPipeError as error:
+                raise OSError("Le moteur Piper a fermé son entrée pendant la synthèse.") from error
             if process.stdout.readline().strip() != "OK":
                 raise OSError("Le moteur Piper a interrompu la synthèse.")
 
@@ -289,7 +500,8 @@ def preload_piper():
 
 
 @contextmanager
-def stream_piper(messages, output, run_audio, on_started=None, *, ready_answer=None, on_text=None, ask_fn=None):
+def stream_piper(messages, output, run_audio, on_started=None, *, ready_answer=None, on_text=None, ask_fn=None,
+                 on_first_chunk=None):
     ask_fn = ask_fn or ask
     with ExitStack() as stack:
         try:
@@ -311,6 +523,8 @@ def stream_piper(messages, output, run_audio, on_started=None, *, ready_answer=N
         def start(sentence):
             nonlocal first_sentence, first_playback
             first_sentence = sentence
+            if on_first_chunk:
+                on_first_chunk()
             first_playback = audio.submit(say_first, sentence)
 
         if ready_answer:
@@ -321,7 +535,9 @@ def stream_piper(messages, output, run_audio, on_started=None, *, ready_answer=N
         yield answer
         try:
             played = first_playback.result()
-            remaining = answer[len(first_sentence):].strip()
+            # first_sentence est le préfixe brut déjà prononcé (phrase ou clause).
+            cut = answer.find(first_sentence)
+            remaining = answer[cut + len(first_sentence):].strip() if cut >= 0 else ""
             rest_wav = None
             if remaining:
                 rest_wav = Path(directory) / "suite.wav"
@@ -370,49 +586,101 @@ def play_beep(run_audio):
     )
 
 
-def record_question(camera=None, image_count=1):
+def capture_pcm(camera, config, popen=subprocess.Popen):
+    """Enregistre du PCM mono 16 kHz, avec arrêt sur silence si activé.
+
+    Renvoie ``(pcm_bytes, recording_end_monotonic, speech_end_offset_s)`` où
+    l’offset est la fin de parole relative au début de l’enregistrement.
+    Sans VAD, comportement historique : durée fixe de ``fixed_seconds``.
+    """
+    command = ["arecord", "-q", "-t", "raw", "-f", "S16_LE", "-r", str(SAMPLE_RATE), "-c", "1"]
+    if camera is not None and hasattr(camera, "start_audio"):
+        process = camera.start_audio(command)
+    else:
+        process = popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    frame_bytes = SAMPLE_RATE // 50 * 2  # 20 ms
+    detector = SilenceDetector(config)
+    chunks = []
+    started = time.monotonic()
+    try:
+        while True:
+            frame = process.stdout.read(frame_bytes)
+            if not frame:
+                break
+            chunks.append(frame)
+            elapsed = sum(len(c) for c in chunks) / (SAMPLE_RATE * 2)
+            if config.vad:
+                if detector.feed(pcm_rms(frame), len(frame) / (SAMPLE_RATE * 2)):
+                    break
+            elif elapsed >= config.fixed_seconds:
+                break
+    except KeyboardInterrupt:
+        process.kill()
+        raise
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+    recording_end = time.monotonic()
+    pcm = b"".join(chunks)
+    if config.vad and detector.last_speech_at is not None:
+        speech_offset = detector.last_speech_at
+        # Rogner le silence final (garder 300 ms) accélère Whisper sans
+        # couper la fin des mots ; l’horodatage caméra reste absolu.
+        keep = int((speech_offset + 0.3) * SAMPLE_RATE) * 2
+        pcm = pcm[:keep]
+    elif config.vad:
+        speech_offset = None
+    else:
+        speech_offset = len(pcm) / (SAMPLE_RATE * 2)
+    return pcm, recording_end, speech_offset, started
+
+
+def record_question(camera=None, image_count=1, record_config=None):
+    """Enregistre, transcrit et renvoie (question, images, fin_de_parole, timings)."""
+    config = record_config or resolve_record_config()
+    timings = TurnTimings()
     print("Préparation du micro…", flush=True)
     whisper = load_whisper()
     import numpy as np
 
     run_audio = camera.run_audio if camera else subprocess.run
-    with TemporaryDirectory() as directory:
-        wav = Path(directory) / "question.wav"
-        play_beep(run_audio)
-        print(f"Parle maintenant ({RECORD_SECONDS} s).", flush=True)
-        with (camera.record_images() if camera else nullcontext()) as frames:
-            run_audio(
-                [
-                    "arecord", "-q", "-t", "wav", "-f", "S16_LE", "-r", str(SAMPLE_RATE),
-                    "-c", "1", "-d", str(RECORD_SECONDS), wav,
-                ],
-                stdin=subprocess.DEVNULL,
-                check=True,
-                timeout=RECORD_SECONDS + 5,
-            )
-            recording_end = time.monotonic()
-        with wave.open(str(wav), "rb") as recording:
-            audio_format = (recording.getframerate(), recording.getnchannels(), recording.getsampwidth())
-            if audio_format != (SAMPLE_RATE, 1, 2):
-                raise ValueError("L’enregistrement doit être en PCM mono 16 bits à 16 kHz.")
-            data = recording.readframes(recording.getnframes())
-    if not data:
-        return "", [], None
+    play_beep(run_audio)
+    if config.vad:
+        print(f"Parle maintenant (arrêt après {config.silence_ms} ms de silence, "
+              f"max {config.max_seconds:g} s).", flush=True)
+    else:
+        print(f"Parle maintenant ({config.fixed_seconds:g} s).", flush=True)
+    with (camera.record_images() if camera else nullcontext()) as frames:
+        pcm, recording_end, speech_offset, record_started = capture_pcm(camera, config)
+    timings.mark("record_end", recording_end)
+    if not pcm or speech_offset is None:
+        return "", [], None, timings
     print("Transcription locale…", flush=True)
-    audio = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768
+    audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
     segments, _ = whisper.transcribe(audio, language="fr", vad_filter=True)
     question = " ".join(filter(None, (segment.text.strip() for segment in segments)))
+    timings.mark("transcribed")
     if not question:
-        return "", [], None
+        return "", [], None, timings
+    # Fin de parole absolue : début d’enregistrement + offset détecté.
+    # Le repli historique (timestamps Whisper) ne sert que sans VAD.
+    if config.vad:
+        speech_end = record_started + speech_offset
+    else:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
 
-    from faster_whisper.vad import VadOptions, get_speech_timestamps
-
-    speech = get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=160, speech_pad_ms=0))
-    if not speech:
-        return question, [], None
-    speech_end = recording_end - (audio.size - speech[-1]["end"]) / SAMPLE_RATE
+        speech = get_speech_timestamps(audio, VadOptions(min_silence_duration_ms=160, speech_pad_ms=0))
+        if not speech:
+            return question, [], None, timings
+        speech_end = recording_end - (audio.size - speech[-1]["end"]) / SAMPLE_RATE
+    timings.mark("speech_end", speech_end)
     images = camera.images_at(frames, speech_end, image_count) if camera else []
-    return question, images, speech_end
+    return question, images, speech_end, timings
 
 
 def main():
@@ -445,6 +713,14 @@ def build_parser():
         "--keep-alive",
         help=f"Durée de maintien du modèle chargé par Ollama (défaut : KUBIKO_KEEP_ALIVE ou {DEFAULT_KEEP_ALIVE})",
     )
+    parser.add_argument("--ollama-timeout", type=int,
+                        help="Timeout Ollama en secondes (défaut : KUBIKO_OLLAMA_TIMEOUT ou 180)")
+    parser.add_argument("--record-max-seconds", type=float,
+                        help="Durée max d’une question micro (défaut : KUBIKO_RECORD_MAX_SECONDS ou 12)")
+    parser.add_argument("--silence-ms", type=int,
+                        help="Silence qui arrête l’enregistrement (défaut : KUBIKO_SILENCE_MS ou 800)")
+    parser.add_argument("--no-vad", action="store_true",
+                        help="Désactiver l’arrêt sur silence : enregistrement fixe de 5 s comme avant")
     return parser
 
 
@@ -457,6 +733,16 @@ def config_from_args(args, env=None):
         num_ctx=getattr(args, "num_ctx", None),
         num_predict=getattr(args, "num_predict", None),
         keep_alive=getattr(args, "keep_alive", None),
+        ollama_timeout=getattr(args, "ollama_timeout", None),
+    )
+
+
+def record_config_from_args(args, env=None):
+    return resolve_record_config(
+        env,
+        vad=False if getattr(args, "no_vad", False) else None,
+        max_seconds=getattr(args, "record_max_seconds", None),
+        silence_ms=getattr(args, "silence_ms", None),
     )
 
 
@@ -684,11 +970,13 @@ def converse(args, photo=None, camera=None, piper_output=None):
             return 0
         images = []
         speech_end = None
+        timings = TurnTimings()
         if not question:
             if not micro:
                 return 0
             try:
-                question, images, speech_end = record_question(camera, args.images)
+                question, images, speech_end, timings = record_question(
+                    camera, args.images, record_config_from_args(args))
             except KeyboardInterrupt:
                 print()
                 return 0
@@ -755,15 +1043,21 @@ def converse(args, photo=None, camera=None, piper_output=None):
         def playback_started(when):
             nonlocal playback_delay
             playback_delay = when - speech_end
+            timings.mark("first_sound", when)
 
         # La voix privilégie des réponses courtes ; une demande de rédaction
         # explicite garde une marge plus large, comme avant cette limite.
         response_limit = max(config.num_predict, 700) if is_writing_request(question) else None
 
+        timings.route, timings.model = route.kind, route.model
+        timings.images = image_count
+        timings.mark("turn_start")
+
         def ask_route(messages_to_send, on_first_sentence=None, *, schema=None, on_text=None):
             return ask(
                 messages_to_send, on_first_sentence, schema=schema, on_text=on_text,
                 model=route.model, config=config, num_predict=response_limit,
+                on_first_token=lambda: timings.mark("first_token"),
             )
 
         try:
@@ -774,6 +1068,7 @@ def converse(args, photo=None, camera=None, piper_output=None):
                 response = stream_piper(
                     turn, piper_output, run_audio, announce,
                     ready_answer=ready_answer, on_text=display, ask_fn=ask_route,
+                    on_first_chunk=lambda: timings.mark("first_tts_chunk"),
                 )
             else:
                 response = nullcontext(ready_answer or ask_route(turn, on_text=display))
@@ -787,12 +1082,25 @@ def converse(args, photo=None, camera=None, piper_output=None):
                     print(f"\n⏱ Génération terminée en {time.perf_counter() - start:.2f} s.", flush=True)
                 else:
                     print(f"🙂 Kubiko : {answer}", flush=True)
+            timings.mark("answer_done")
             if playback_delay is not None:
                 print(f"⏱ Fin de parole → début de lecture ({image_count} image(s)) : {playback_delay:.2f} s", flush=True)
+            if os.environ.get("KUBIKO_DEBUG") == "1":
+                print(f"⏱ Timings (s depuis fin de parole) : {timings.summary()}", file=sys.stderr)
+            timings_path = os.environ.get("KUBIKO_TIMINGS_JSONL")
+            if timings_path:
+                try:
+                    timings.append_jsonl(timings_path)
+                except OSError as error:
+                    print(f"Timings non enregistrés ({error}).", file=sys.stderr)
+        except KeyboardInterrupt:
+            print("\nInterrompu. Ctrl+D ou /quitter pour sortir.")
+            continue
         except (HTTPException, OSError, ValueError, KeyError, TypeError) as error:
             if streaming:
                 print()
-            print(f"Ollama : {error}. Vérifie le serveur et le modèle, puis réessaie.", file=sys.stderr)
+            # Les OllamaError portent déjà l’action corrective.
+            print(f"Ollama : {error}", file=sys.stderr)
             continue
         if piper_output and not play_reply:
             try:
@@ -801,7 +1109,7 @@ def converse(args, photo=None, camera=None, piper_output=None):
                 print(f"Échec de la synthèse Piper ({error}).", file=sys.stderr)
                 continue
         elif speaker:
-            subprocess.run([speaker, "-v", "fr", "--stdin"], input=answer, text=True, check=False)
+            subprocess.run([speaker, "-v", "fr", "--stdin"], input=normalize_for_speech(answer), text=True, check=False)
     return 0
 
 

@@ -1,0 +1,9 @@
+# Environnement micro Kubiko (~/kubiko-micro/.venv) — voir README.
+# Le cœur texte/vision n’utilise que la bibliothèque standard Python.
+faster-whisper
+numpy
+# Optionnel, seulement pour --web :
+# beautifulsoup4
+# Optionnel, seulement pour --camera-live :
+# opencv-python
+# Piper vit dans son propre venv (~/kubiko-voix/.venv), pas ici.
