@@ -6,91 +6,32 @@ Lead DevOps / DevSecOps. Ce dépôt documente mon passage de l’industrialisati
 
 ## Lancer Kubiko
 
-Kubiko est l’assistant local rapide du dépôt : conversation au micro, vision sur photo, voix Piper, modèles 100 % locaux via Ollama. Critère principal : le délai entre la fin de parole et le premier mot entendu. Le TP complet, enchaîné étape par étape, est dans [labs/kubiko/README.md](labs/kubiko/README.md) ; ci-dessous, le lancement rapide.
-
-### Prérequis courts
-
-- Ollama installé et démarré. Sur mon ThinkPad (Kubuntu), Ollama est en **snap** : chaque commande est préfixée par `snap run`. Si Ollama est installé en service chez toi, enlève le préfixe.
-- Modèles locaux : texte `gemma3:4b`, vision `qwen3-vl:2b-instruct` (défauts choisis par benchmark le 22 décembre 2026, 100 % CPU). Kubiko ne télécharge jamais rien : récupère les modèles absents à la main.
-- Python 3, le venv micro `~/kubiko-micro/.venv` (faster-whisper, numpy), le modèle Whisper dans `~/kubiko-micro/whisper-base`, la voix Piper `fr_FR-siwis-medium` dans `~/kubiko-voix`, `arecord` et `paplay` présents.
-- Une photo non sensible `objet.jpg` (ou `objet.png`) dans `labs/kubiko` pour les questions vision. Pas de visage, pas de document.
-
-Vérifier Ollama et les modèles, télécharger seulement les absents :
+Une seule commande. Pas de photo à préparer, pas de modèle à régler : Kubiko discute au micro, répond à voix haute (Piper), et quand tu lui dis « regarde ça », il capture la webcam à cet instant et décrit ce qu'il voit.
 
 ```bash
-snap run ollama list
-snap run ollama pull gemma3:4b
-snap run ollama pull qwen3-vl:2b-instruct
-snap run ollama list
-```
-
-Si `snap run ollama list` répond, Ollama tourne déjà : ne lance rien d’autre. En cas d’erreur de connexion, démarre-le dans un terminal dédié laissé ouvert (`snap run ollama serve`) ; « address already in use » signifie qu’il tourne déjà.
-
-### Récupérer la branche et aller dans le dossier
-
-```bash
-cd ~/tp-ia
-git status --short --branch
-git fetch origin
-git switch orbite/kubiko-latence
+cd ~/tp-ia/labs/kubiko
 git pull --ff-only
-cd labs/kubiko
-git log -1 --oneline
+KUBIKO_DEBUG=1 ~/kubiko-micro/.venv/bin/python kubiko.py --micro --piper reponse.wav --play
 ```
 
-### Lancer Kubiko (micro + Piper + debug)
+Au prompt, **Entrée** pour parler après le bip ; l'enregistrement s'arrête après 800 ms de silence. **Ctrl+C** interrompt, **Ctrl+D** ferme.
 
-```bash
-cd ~/tp-ia/labs/kubiko
-KUBIKO_DEBUG=1 \
-~/kubiko-micro/.venv/bin/python kubiko.py objet.jpg --micro --piper reponse.wav --play
-```
+### Tester, dans l'ordre
 
-Aucune variable de modèle à régler : texte Gemma et vision Qwen sont les défauts. Au prompt, **Entrée** pour parler après le bip ; l’enregistrement s’arrête après 800 ms de silence (max 12 s). **Ctrl+C** interrompt une génération, **Ctrl+D** ferme. Avec `KUBIKO_DEBUG=1`, chaque tour affiche la route choisie et les timings depuis la fin de parole : transcription, premier token, première clause TTS, premier son.
+1. **« Bonjour »** → réponse immédiate en français. **« Hello »** → en anglais. **« Salam »** → darija.
+2. **« Explique simplement à quoi sert un conteneur Docker. »** → réponse courte lue à voix haute.
+3. Montre quelque chose à la webcam : **« Regarde ça, qu'est-ce que tu vois ? »** → Kubiko capture une image fraîche et la décrit.
+4. **« Et ça sert à quoi ? »** → suivi en conversation, sans nouvelle capture.
 
-Variante image PNG (si ta photo s’appelle `objet.png`) :
+Note le délai entre la fin de ta phrase et le premier mot entendu : c'est le critère principal. Si la webcam est occupée par une autre application, Kubiko le dit à voix haute et la conversation continue.
 
-```bash
-cd ~/tp-ia/labs/kubiko
-KUBIKO_DEBUG=1 \
-~/kubiko-micro/.venv/bin/python kubiko.py objet.png --micro --piper reponse.wav --play
-```
+### Prérequis (une seule fois, déjà faits sur le ThinkPad)
 
-Sans micro, tape les questions au clavier : les routes texte/vision et le chemin rapide restent testables.
+- Ollama démarré (en snap : `snap run ollama list` doit répondre ; sinon `snap run ollama serve` dans un terminal dédié), modèles `gemma3:4b` (texte) et `qwen3-vl:2b-instruct` (vision) présents dans `snap run ollama list` — ce sont les défauts internes, rien à passer en commande.
+- Venv micro `~/kubiko-micro/.venv`, voix Piper dans `~/kubiko-voix`, webcam libre.
+- Branche `orbite/kubiko-latence` récupérée (`git switch orbite/kubiko-latence` la première fois).
 
-### Options principales
-
-| Option | Rôle |
-|---|---|
-| `--micro` | Questions au micro (Whisper), arrêt sur silence |
-| `--piper reponse.wav` | Voix Piper, réponse entière conservée dans le WAV |
-| `--play` | Lecture audio dès la première clause complète |
-| `--text-model <modèle>` | Modèle de conversation (défaut `gemma3:4b`) |
-| `--vision-model <modèle>` | Modèle vision (défaut `qwen3-vl:2b-instruct`) |
-| `--model <modèle>` | Même modèle pour les deux routes |
-| `KUBIKO_DEBUG=1` | Affiche route, modèle et timings à chaque tour |
-| `--no-vad` | Ancien enregistrement fixe de 5 s, sans arrêt sur silence |
-| `--silence-ms 1200` | Silence d’arrêt plus long si tes fins de phrase sont coupées |
-
-Exemple avec modèles explicites (équivalent aux défauts) :
-
-```bash
-cd ~/tp-ia/labs/kubiko
-KUBIKO_DEBUG=1 \
-~/kubiko-micro/.venv/bin/python kubiko.py objet.jpg --micro --piper reponse.wav --play \
-  --text-model gemma3:4b --vision-model qwen3-vl:2b-instruct
-```
-
-### Scénario de test rapide
-
-1. **« Bonjour »** → réponse immédiate en français, sans passer par le modèle. **« Hello »** → réponse en anglais. **« Salam »** → darija.
-2. **Question texte** — « Explique simplement à quoi sert un conteneur Docker. » → route `text`, Gemma, réponse courte lue par Piper.
-3. **Question vision** — « Regarde ça, qu’est-ce que tu vois ? » → route `vision`, Qwen3-VL, description de la photo sans invention.
-4. **Suivi sans image** — « Et ça sert à quoi ? » → route `text`, l’ancienne image n’est pas renvoyée.
-
-Note le délai fin de parole → premier mot à chaque étape : c’est le chiffre qui décide si Kubiko est un vrai assistant rapide.
-
-Pour le TP complet (prérequis détaillés, préchauffage, tests unitaires, benchmark, dépannage) : [labs/kubiko/README.md](labs/kubiko/README.md).
+Options avancées et TP complet : [labs/kubiko/README.md](labs/kubiko/README.md).
 
 ## Le reste du dépôt
 

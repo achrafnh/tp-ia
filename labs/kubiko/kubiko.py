@@ -692,7 +692,7 @@ def main():
 
 def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("photo", type=Path, nargs="?", help="Fichier JPG ou PNG")
+    parser.add_argument("photo", type=Path, nargs="?", help="Photo JPG/PNG optionnelle ; sans photo, une question visuelle capture la webcam")
     voice = parser.add_mutually_exclusive_group()
     voice.add_argument("--voix", action="store_true", help="Lire les réponses avec eSpeak NG")
     voice.add_argument(
@@ -700,7 +700,8 @@ def build_parser():
     )
     parser.add_argument("--play", action="store_true", help="Jouer le WAV avec paplay après chaque réponse")
     parser.add_argument("--micro", action="store_true", help="Enregistrer une question après Entrée et la transcrire")
-    parser.add_argument("--camera-live", action="store_true", help="Utiliser la webcam, le micro et la lecture Piper")
+    parser.add_argument("--camera-live", action="store_true", help="Aperçu webcam en direct (optionnel : sans lui, « regarde ça » capture une image fraîche)")
+    parser.add_argument("--no-camera", action="store_true", help="Ne jamais capturer la webcam sur une question visuelle")
     parser.add_argument("--web", action="store_true", help="Rechercher les informations publiques sur des sites officiels")
     parser.add_argument("--images", type=int, choices=(1, 4), default=1, help="Nombre de trames envoyées en mode webcam")
     parser.add_argument("--model", help="Modèle Ollama pour le texte et la vision (défaut : KUBIKO_MODEL ou gemma3:4b)")
@@ -896,13 +897,108 @@ VISUAL_QUESTION = re.compile(
     r"|\bde quelle couleur (?:est|sont) (?:cet|cette|ce|ces|l['’]objet)\b"
     r"|\b(?:lis|lire|déchiffre) (?:ce|cette|le|la|l['’])\b"
     r"|\bquel code est écrit\b|\bqu['’]est-ce qui est écrit\b"
-    r"|\bdécris (?:ce que tu vois|cette image|cette photo|la scène)\b)",
+    r"|\bdécris (?:ce que tu vois|cette image|cette photo|la scène)\b"
+    r"|\bwhat do you see\b|\blook at (?:this|that|me)\b|\bdescribe (?:this|what you see)\b)",
     re.I,
 )
 
 
 def is_visual_question(question):
     return bool(VISUAL_QUESTION.search(question))
+
+
+class CameraUnavailable(RuntimeError):
+    """Webcam absente, occupée ou illisible : message clair, conversation intacte."""
+
+
+def capture_webcam_frame(device=0):
+    """Capture UNE image fraîche de la webcam et renvoie les octets JPEG.
+
+    Aucun fichier n'est conservé : l'image vit en mémoire le temps du tour.
+    Essaie OpenCV (déjà utilisé par --camera-live), puis ffmpeg/v4l2.
+    Lève CameraUnavailable avec un message lisible si la caméra est absente,
+    occupée par une autre application, ou ne fournit aucune image.
+    """
+    try:
+        import cv2
+    except ImportError:
+        cv2 = None
+    if cv2 is not None:
+        capture = cv2.VideoCapture(device, cv2.CAP_V4L2)
+        try:
+            if not capture.isOpened():
+                raise CameraUnavailable(
+                    "Je ne peux pas ouvrir la webcam. Vérifie qu'elle n'est pas "
+                    "utilisée par une autre application, puis réessaie.")
+            capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            frame = None
+            for _ in range(5):  # laisser l'exposition se stabiliser
+                ok, candidate = capture.read()
+                if ok and candidate is not None:
+                    frame = candidate
+            if frame is None:
+                raise CameraUnavailable(
+                    "La webcam est ouverte, mais je n'ai reçu aucune image. Réessaie.")
+            ok, jpeg = cv2.imencode(".jpg", frame)
+            if not ok:
+                raise CameraUnavailable("Je n'ai pas pu encoder l'image de la webcam. Réessaie.")
+            return jpeg.tobytes()
+        finally:
+            capture.release()
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        with TemporaryDirectory() as directory:
+            target = Path(directory) / "capture.jpg"
+            result = subprocess.run(
+                [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "v4l2",
+                 "-video_size", "640x480", "-i", f"/dev/video{device}",
+                 "-frames:v", "1", "-y", str(target)],
+                capture_output=True, timeout=10, check=False)
+            if result.returncode == 0 and target.is_file() and target.stat().st_size:
+                return target.read_bytes()  # fichier temporaire supprimé avec le dossier
+        raise CameraUnavailable(
+            "Je ne peux pas ouvrir la webcam. Vérifie qu'elle n'est pas "
+            "utilisée par une autre application, puis réessaie.")
+    raise CameraUnavailable(
+        "Je ne trouve pas de quoi utiliser la webcam (OpenCV ou ffmpeg absent). "
+        "Installe python3-opencv, puis réessaie.")
+
+
+CAMERA_ERROR_ANSWERS = {
+    "fr": "Je ne peux pas utiliser la webcam pour le moment. Vérifie qu'elle n'est pas "
+          "occupée par une autre application, puis redemande-moi de regarder.",
+    "en": "I can't use the webcam right now. Check that no other app is using it, "
+          "then ask me to look again.",
+    "darija": "Ma qdertch nstaamel l'webcam daba. Chouf wach chi application okhra "
+              "khadama biha, w 3awed qoul liya nchouf.",
+}
+
+
+def resolve_visual_images(question, *, photo=None, camera_images=(), ready_answer=None,
+                          capture_fn=None, camera_enabled=True):
+    """Décide l'image d'un tour visuel sans exiger de fichier photo.
+
+    Renvoie ``(images_bytes, erreur_parlée_ou_None)`` :
+    - question non visuelle ou réponse déjà prête : aucune capture ;
+    - image déjà fournie (webcam live ou photo en argument) : inchangée ;
+    - sinon, question visuelle : capture webcam fraîche à cet instant ;
+    - caméra absente/occupée : réponse parlée claire, pas de plantage.
+    """
+    if ready_answer or photo is not None or camera_images:
+        return list(camera_images), None
+    if not is_visual_question(question):
+        return [], None
+    if not camera_enabled:
+        return [], CAMERA_ERROR_ANSWERS.get(detect_language(question),
+                                            CAMERA_ERROR_ANSWERS["fr"])
+    capture = capture_fn or capture_webcam_frame
+    try:
+        return [capture()], None
+    except CameraUnavailable:
+        return [], CAMERA_ERROR_ANSWERS.get(detect_language(question),
+                                            CAMERA_ERROR_ANSWERS["fr"])
 
 
 @dataclass(frozen=True)
@@ -1071,6 +1167,14 @@ def converse(args, photo=None, camera=None, piper_output=None):
         except (HTTPException, ImportError, OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
             print(f"Outil indisponible ({error}).", file=sys.stderr)
             continue
+        if not camera:
+            images, camera_error = resolve_visual_images(
+                question, photo=photo, camera_images=images,
+                ready_answer=ready_answer,
+                camera_enabled=not getattr(args, "no_camera", False))
+            if camera_error:
+                print(f"📷 {camera_error}", file=sys.stderr)
+                ready_answer = camera_error
         route, message, turn = prepare_turn(
             question,
             config=config,

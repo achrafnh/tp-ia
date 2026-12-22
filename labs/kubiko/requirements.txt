@@ -4,6 +4,6 @@ faster-whisper
 numpy
 # Optionnel, seulement pour --web :
 # beautifulsoup4
-# Optionnel, seulement pour --camera-live :
+# Pour la capture webcam sur « regarde ça » (ou ffmpeg système en repli) :
 # opencv-python
 # Piper vit dans son propre venv (~/kubiko-voix/.venv), pas ici.

@@ -28,7 +28,7 @@ Chaque étape suppose la précédente terminée. Si une commande a déjà été 
 ### Étape 0 — Prérequis (une seule fois)
 
 - Python 3, le venv micro `~/kubiko-micro/.venv` (faster-whisper, numpy), le modèle Whisper dans `~/kubiko-micro/whisper-base`, la voix Piper `fr_FR-siwis-medium` dans `~/kubiko-voix`, `arecord` et `paplay` présents.
-- Une photo non sensible `objet.jpg` (ou `objet.png`) dans `labs/kubiko` pour les tests vision. Pas de visage, pas de document.
+- Webcam libre (aucune autre application dessus) : la vision capture une image fraîche quand tu dis « regarde ça ». Aucune photo à préparer. OpenCV (`opencv-python`) ou `ffmpeg` pour la capture.
 
 Vérification rapide :
 
@@ -38,7 +38,7 @@ python3 --version
 ~/kubiko-micro/.venv/bin/python --version
 ls ~/kubiko-voix
 which arecord paplay
-ls objet.jpg objet.png 2>/dev/null
+ls /dev/video*
 ```
 
 ### Étape 1 — Récupérer la branche
@@ -96,7 +96,7 @@ Le premier appel charge le modèle et fausse les mesures : préchauffe avant de 
 
 ```bash
 snap run ollama run gemma3:4b "Réponds en une phrase : prêt ?"
-snap run ollama run qwen3-vl:2b-instruct "./objet.jpg Décris cet objet en une phrase, sans inventer."
+snap run ollama run qwen3-vl:2b-instruct "Réponds en une phrase : prêt ?"
 snap run ollama ps
 ```
 
@@ -106,7 +106,7 @@ Dans `ollama ps`, relève la colonne **PROCESSOR** de chaque modèle. Le 22/12/2
 
 ```bash
 cd ~/tp-ia/labs/kubiko
-python3 -m py_compile kubiko.py benchmark.py camera_live.py test_kubiko_latency.py test_kubiko_voice.py test_kubiko_fast.py
+python3 -m py_compile kubiko.py benchmark.py camera_live.py test_kubiko_latency.py test_kubiko_voice.py test_kubiko_fast.py test_kubiko_camera.py
 python3 -m unittest discover -p 'test_*.py'
 ```
 
@@ -135,21 +135,20 @@ python3 benchmark.py \
 
 Le benchmark mesure 1er texte et total côté modèle. Il ne mesure ni Whisper ni Piper : le délai fin de parole → premier son se lit à l'étape 6.
 
-### Étape 6 — Lancer Kubiko (défauts benchmark, micro + Piper)
+### Étape 6 — Lancer Kubiko : une seule commande
 
 ```bash
 cd ~/tp-ia/labs/kubiko
-KUBIKO_DEBUG=1 \
-~/kubiko-micro/.venv/bin/python kubiko.py objet.jpg --micro --piper reponse.wav --play
+KUBIKO_DEBUG=1 ~/kubiko-micro/.venv/bin/python kubiko.py --micro --piper reponse.wav --play
 ```
 
-Aucune variable de modèle à régler : texte Gemma et vision Qwen sont les défauts. Au prompt, **Entrée** pour parler après le bip ; l'enregistrement s'arrête après 800 ms de silence (max 12 s). `--silence-ms 1200` si ça coupe tes fins de phrase, `--no-vad` pour l'ancien mode 5 s fixes. **Ctrl+C** interrompt une génération, **Ctrl+D** ferme.
+C'est tout : pas de photo en argument, pas de modèle à régler (texte Gemma, vision Qwen sont les défauts internes). Quand tu dis « regarde ça, qu'est-ce que tu vois ? », Kubiko capture la webcam à cet instant et décrit ce qu'il voit. Si la webcam est occupée, il le dit à voix haute et la conversation continue. Au prompt, **Entrée** pour parler après le bip ; l'enregistrement s'arrête après 800 ms de silence (max 12 s). `--silence-ms 1200` si ça coupe tes fins de phrase, `--no-vad` pour l'ancien mode 5 s fixes. **Ctrl+C** interrompt une génération, **Ctrl+D** ferme.
 
 Avec `KUBIKO_DEBUG=1`, chaque tour affiche la route (`Route text/vision · modèle · raison`) et les **timings** en secondes depuis la fin de parole : transcription, premier token, première clause TTS, premier son. C'est là qu'on juge la rapidité réelle. Pour conserver les mesures sans contenu de conversation :
 
 ```bash
 KUBIKO_DEBUG=1 KUBIKO_TIMINGS_JSONL=timings.jsonl \
-~/kubiko-micro/.venv/bin/python kubiko.py objet.jpg --micro --piper reponse.wav --play
+~/kubiko-micro/.venv/bin/python kubiko.py --micro --piper reponse.wav --play
 ```
 
 ### Étape 7 — Scénario de validation (dans l'ordre)
@@ -157,9 +156,9 @@ KUBIKO_DEBUG=1 KUBIKO_TIMINGS_JSONL=timings.jsonl \
 1. **« Bonjour »** → réponse immédiate, en français, sans « Kubiko réfléchit ». Même test avec « Hello » → réponse en anglais. « Salam » → darija.
 2. **« Comment vas-tu ? »** → immédiat aussi (chemin rapide).
 3. **Question texte** — « Explique simplement à quoi sert un conteneur Docker. » → route `text`, Gemma, réponse courte lue par Piper, première clause entendue avant la fin de génération.
-4. **Question vision** — « Qu’est-ce que tu vois sur la photo ? » → route `vision`, Qwen3-VL, description sans invention.
+4. **Question vision** — montre quelque chose à la webcam : « Regarde ça, qu’est-ce que tu vois ? » → capture fraîche, route `vision`, Qwen3-VL, description sans invention.
 5. **Suivi sans image** — « Et ça sert à quoi ? » → route `text`, l'ancienne image n'est pas renvoyée.
-6. **Nouvelle question vision** — « De quelle couleur est l’objet principal ? » → route `vision` à nouveau.
+6. **Nouvelle question vision** — « Regarde ça, de quelle couleur est l’objet principal ? » → nouvelle capture, route `vision` à nouveau.
 7. **Alternance texte → vision → texte** sans relancer : observer un éventuel rechargement de modèle et le délai au premier son après chaque changement. `snap run ollama ps` dans un autre terminal pendant l'alternance.
 
 ### Étape 8 — Résultats à rapporter
@@ -180,7 +179,7 @@ KUBIKO_DEBUG=1 KUBIKO_TIMINGS_JSONL=timings.jsonl \
 | Salutations, merci, au revoir, « ça va » (FR/EN/darija) | **Chemin rapide local, aucun LLM** | Non |
 | Notes, tâches, rappels, calcul, heure | Code déterministe local | Non |
 | Conversation, suivi, rédaction, contexte personnel | Modèle texte (`gemma3:4b`) | Non |
-| « Regarde ça », couleur d'un objet, lecture d'erreur, 1re question sur une photo | Modèle vision (`qwen3-vl:2b-instruct`), répond directement | Oui, image courante seulement |
+| « Regarde ça », couleur d'un objet, lecture d'erreur | Capture webcam fraîche, modèle vision (`qwen3-vl:2b-instruct`), répond directement | Oui, capture du moment seulement, rien n'est conservé |
 | Suivi après une description | Modèle texte, description dans l'historique | Non |
 
 - **Langue** : Kubiko répond dans la langue de la dernière phrase (français, anglais, darija). Phrase courte ambiguë → français, jamais de demande de répétition pour cause de langue « incertaine ».
@@ -206,7 +205,7 @@ KUBIKO_DEBUG=1 KUBIKO_TIMINGS_JSONL=timings.jsonl \
 
 ### Dépannage court
 
-- **`Image introuvable : objet.jpg`** : la photo n'est pas dans `labs/kubiko` de ce clone. Copie une photo non sensible sous ce nom (ou passe `objet.png` en argument et dans `--image`).
+- **Webcam occupée / aucune image** : ferme l'application qui utilise la webcam (visio, navigateur), puis redemande « regarde ça ». Kubiko le signale à voix haute sans planter. Capture via OpenCV ou `ffmpeg` ; `--no-camera` désactive la capture, `--camera-live` ajoute l'aperçu en direct (optionnel).
 - **`address already in use`** au `serve` : Ollama tourne déjà, continue.
 - **`systemctl … ollama.service not found`** : normal en installation snap, utilise `snap run ollama …`.
 - **Modèle absent** : `snap run ollama list`, puis `pull` manuel du tag exact. Rien n'est téléchargé automatiquement.
