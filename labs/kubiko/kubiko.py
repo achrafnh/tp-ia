@@ -888,23 +888,71 @@ def handle_request(question, *, web, force_web, ask_fn=None):
     return None, ""
 
 
-VISUAL_QUESTION = re.compile(
+# Demandes visuelles en français parlé (test réel du 22/12/2026 : « prends une
+# photo » partait au modèle texte, qui répondait hors sujet sur un prix).
+# On couvre largement photo / image / capture / caméra / regarde / vois /
+# montre, avec des garde-fous pour les questions texte SUR la photo
+# (prix, définition, tutoriel) qui ne doivent jamais déclencher la webcam.
+_VISUAL_STRONG = re.compile(
     r"(?:\bregarde(?:-moi| ça| cela| cette| cet| devant)?\b"
     r"|\btu vois\b|\bvois-tu\b|\bque vois-tu\b|\bqu['’]est-ce que tu vois\b"
-    r"|\bsur (?:la|cette|l['’])\s*(?:photo|image|caméra|webcam|écran)\b"
-    r"|\bdevant toi\b|\bje porte\b|\bqu['’]est-ce que je porte\b"
+    r"|\bdevant toi\b|\bje te montre\b|\bje montre\b"
+    r"|\bwhat do you see\b|\blook at (?:this|that|me)\b)",
+    re.I,
+)
+_VISUAL_TEXT_ONLY = re.compile(
+    r"(?:\b(?:combien|prix|coûte|coute|acheter|achat|vendre)\b[^?]*\b(?:photo|caméra|camera|appareil)\b"
+    r"|\b(?:c['’]est quoi|qu['’]est-ce que c['’]est qu|définis|explique(?:-moi)?)\b[^?]*\b(?:une photo|la photographie|un appareil photo|une caméra)\b"
+    r"|\bcomment (?:prendre|faire|réussir) une (?:bonne )?photo\b"
+    r"|\b(?:montre-moi|regarde) comment\b"
+    r"|\b(?:histoire|inventeur|invention) de la (?:photo|photographie)\b"
+    r"|\bappareil photo\b[^?]*\b(?:acheter|choisir|conseil|meilleur)\b)",
+    re.I,
+)
+VISUAL_QUESTION = re.compile(
+    r"(?:\bregard(?:e|es|ez)(?:-moi)?\b"
+    r"|\btu vois\b|\bvois-tu\b|\bque vois-tu\b|\bqu['’]est-ce que tu vois\b"
+    r"|\bvois (?:ça|cela|ceci|cette|cet|devant)\b"
+    r"|\b(?:prends|prendre|fais|faire|demande|demander|donne|donner|envoie|envoyer|"
+    r"capture|capturer|shoot|snap|take)\b[^?]{0,30}\b(?:photo|foto|image|picture|capture)\b"
+    r"|\b(?:je veux|je voudrais|j['’]aimerais|il me faut)\b[^?]{0,20}\b(?:photo|foto|image|capture)\b"
+    r"|\bune (?:photo|foto|image)\b(?:\s+(?:de moi|de ça|de cela|s['’]il te plaît|stp))?\s*[!.?]*\s*$"
+    r"|^(?:photo|foto|image|capture|caméra|camera|webcam)[!.? ]*$"
+    r"|\bphotographi(?:e|er|ez|é)\b|\ben photo\b"
+    r"|\b(?:allume|ouvre|active|utilise|utiliser|branche)\b[^?]{0,20}\b(?:caméra|camera|webcam)\b"
+    r"|\b(?:avec|par|via) (?:la|ta) (?:caméra|camera|webcam)\b"
+    r"|\bsur (?:la|cette|l['’])\s*(?:photo|image|caméra|camera|webcam|écran)\b"
+    r"|\bdevant toi\b|\bje (?:te )?montre\b|\bje porte\b|\bqu['’]est-ce que je porte\b"
+    r"|\bmontre-moi (?:ça|cela|ce que tu vois|ce que tu as vu)\b|^montre-moi[!.? ]*$"
     r"|\bcet objet\b|\bcette image\b|\bcette photo\b"
     r"|\bde quelle couleur (?:est|sont) (?:cet|cette|ce|ces|l['’]objet)\b"
     r"|\b(?:lis|lire|déchiffre) (?:ce|cette|le|la|l['’])\b"
     r"|\bquel code est écrit\b|\bqu['’]est-ce qui est écrit\b"
-    r"|\bdécris (?:ce que tu vois|cette image|cette photo|la scène)\b"
-    r"|\bwhat do you see\b|\blook at (?:this|that|me)\b|\bdescribe (?:this|what you see)\b)",
+    r"|\bdécris(?:-moi)? (?:ce que tu vois|cette image|cette photo|la scène|ce qu['’]il y a)\b"
+    r"|^(?:c['’]est quoi ça|qu['’]est-ce que c['’]est que ça|et ça|c['’]est quoi)[!.? ]*$"
+    r"|\bwhat do you see\b|\blook at (?:this|that|me)\b|\bdescribe (?:this|what you see)\b"
+    r"|\btake (?:a )?(?:photo|picture)\b|\bshow me what you see\b"
+    r"|\bchouf\b|\bsaw(?:e|é)r(?:ni)?\b)",
     re.I,
 )
 
 
 def is_visual_question(question):
-    return bool(VISUAL_QUESTION.search(question))
+    text = " ".join((question or "").strip().split())
+    if not text:
+        return False
+    # Question texte sur la photo (prix, définition, tutoriel) : pas de capture,
+    # sauf demande visuelle forte explicite dans la même phrase.
+    if _VISUAL_TEXT_ONLY.search(text) and not _VISUAL_STRONG.search(text):
+        return False
+    return bool(VISUAL_QUESTION.search(text))
+
+
+def debug_route_log(question, route, *, captured=False, image_count=0):
+    """Ligne de debug lisible : transcription, route choisie, capture ou non."""
+    capture = "capture webcam" if captured else "sans capture"
+    return (f"🔎 Transcription : « {question} » · route {route.kind} · "
+            f"{route.model} · {capture} · {image_count} image(s) · {route.reason}")
 
 
 class CameraUnavailable(RuntimeError):
@@ -1167,7 +1215,12 @@ def converse(args, photo=None, camera=None, piper_output=None):
         except (HTTPException, ImportError, OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
             print(f"Outil indisponible ({error}).", file=sys.stderr)
             continue
+        captured = False
         if not camera:
+            if (is_visual_question(question) and not ready_answer and photo is None
+                    and not images and not getattr(args, "no_camera", False)):
+                print("📷 Je capture une image de la webcam…", flush=True)
+                captured = True
             images, camera_error = resolve_visual_images(
                 question, photo=photo, camera_images=images,
                 ready_answer=ready_answer,
@@ -1175,6 +1228,7 @@ def converse(args, photo=None, camera=None, piper_output=None):
             if camera_error:
                 print(f"📷 {camera_error}", file=sys.stderr)
                 ready_answer = camera_error
+                captured = False
         route, message, turn = prepare_turn(
             question,
             config=config,
@@ -1189,8 +1243,11 @@ def converse(args, photo=None, camera=None, piper_output=None):
             if not images or not camera.confirm_stream():
                 print("Images insuffisantes à la fin de la question. Réessaie avec la webcam active.")
                 continue
-        if os.environ.get("KUBIKO_DEBUG") == "1" and not ready_answer:
-            print(f"Route {route.kind} · {route.model} · {route.reason}", file=sys.stderr)
+        if os.environ.get("KUBIKO_DEBUG") == "1":
+            print(debug_route_log(
+                question, route, captured=captured,
+                image_count=len(images) + (1 if photo is not None and route.send_image else 0)),
+                file=sys.stderr)
         if not ready_answer:
             print("👀 Kubiko réfléchit…", flush=True)
         start = time.perf_counter()

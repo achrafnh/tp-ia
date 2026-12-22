@@ -56,3 +56,58 @@ class ResolveVisualImagesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VisualPhrasingTest(unittest.TestCase):
+    """Formulations parlées qui doivent déclencher capture + vision.
+
+    Régression du 22/12/2026 : « prends une photo » partait au modèle texte.
+    """
+
+    def test_photo_requests_trigger_vision(self):
+        for phrase in (
+            "Prends une photo", "Fais une photo", "Photo", "Regarde",
+            "Tu peux prendre une photo ?", "Capture une image",
+            "Allume la caméra", "Je veux une photo", "Une photo s'il te plaît",
+            "Prends-moi en photo", "Photographie-moi", "Montre-moi",
+            "Je te montre ça", "Décris ce que tu vois", "C'est quoi ça ?",
+            "Take a photo", "Regarde ça, qu'est-ce que tu vois ?",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertTrue(kubiko.is_visual_question(phrase))
+
+    def test_photo_request_captures_and_routes_vision(self):
+        calls = []
+        images, error = kubiko.resolve_visual_images(
+            "Prends une photo", capture_fn=lambda: calls.append(1) or b"jpeg")
+        self.assertEqual((images, error, len(calls)), ([b"jpeg"], None, 1))
+        route = kubiko.choose_route(
+            "Prends une photo", config=kubiko.resolve_config({}),
+            has_camera_image=True)
+        self.assertEqual(route.kind, "vision")
+
+    def test_text_questions_about_photo_never_capture(self):
+        for phrase in (
+            "Explique Docker en une phrase.", "Combien coûte une photo ?",
+            "C'est quoi une photo ?", "Comment prendre une bonne photo ?",
+            "Montre-moi comment faire un gâteau",
+            "Quelle est l'histoire de la photographie ?",
+            "Bonjour", "Quel temps fait-il ?",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertFalse(kubiko.is_visual_question(phrase))
+                images, error = kubiko.resolve_visual_images(
+                    phrase,
+                    capture_fn=lambda: (_ for _ in ()).throw(
+                        AssertionError("capture interdite")))
+                self.assertEqual((images, error), ([], None))
+
+    def test_debug_log_shows_transcription_route_and_capture(self):
+        route = kubiko.choose_route(
+            "Prends une photo", config=kubiko.resolve_config({}),
+            has_camera_image=True)
+        line = kubiko.debug_route_log(
+            "Prends une photo", route, captured=True, image_count=1)
+        self.assertIn("Prends une photo", line)
+        self.assertIn("route vision", line)
+        self.assertIn("capture webcam", line)
