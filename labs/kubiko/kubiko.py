@@ -29,9 +29,11 @@ if __package__:
 else:
     import personal
 
-MODEL = "gemma3:4b"
+MODEL = "gemma3:4b"  # texte : vainqueur du benchmark du 22/12/2026 sur le ThinkPad (100 % CPU)
+VISION_MODEL = "qwen3-vl:2b-instruct"  # vision : vainqueur du même benchmark
 DEFAULT_NUM_CTX = 8192
-DEFAULT_NUM_PREDICT = 192
+DEFAULT_NUM_PREDICT = 96  # réponses vocales courtes par défaut (premier mot rapide)
+VOICE_NUM_PREDICT = 80
 DEFAULT_KEEP_ALIVE = "10m"
 
 
@@ -40,7 +42,7 @@ class ModelConfig:
     """Modèles et limites de génération utilisés par une session Kubiko."""
 
     text_model: str = MODEL
-    vision_model: str = MODEL
+    vision_model: str = VISION_MODEL
     num_ctx: int = DEFAULT_NUM_CTX
     num_predict: int = DEFAULT_NUM_PREDICT
     keep_alive: str | int = DEFAULT_KEEP_ALIVE
@@ -77,10 +79,10 @@ def resolve_config(env=None, *, model=None, text_model=None, vision_model=None,
     texte ou vision plus spécifique est fourni. Aucun modèle n’est téléchargé.
     """
     env = os.environ if env is None else env
-    shared = model or env.get("KUBIKO_MODEL") or MODEL
+    shared = model or env.get("KUBIKO_MODEL")
     return ModelConfig(
-        text_model=text_model or env.get("KUBIKO_TEXT_MODEL") or shared,
-        vision_model=vision_model or env.get("KUBIKO_VISION_MODEL") or shared,
+        text_model=text_model or env.get("KUBIKO_TEXT_MODEL") or shared or MODEL,
+        vision_model=vision_model or env.get("KUBIKO_VISION_MODEL") or shared or VISION_MODEL,
         num_ctx=_positive_int(
             num_ctx if num_ctx is not None else env.get("KUBIKO_NUM_CTX", DEFAULT_NUM_CTX),
             "num_ctx",
@@ -107,9 +109,9 @@ RECORD_SECONDS = 5
 SENTENCE_END = re.compile(r"[.!?…]+[»”\"')\]]*(?=\s|$)")
 ABBREVIATION = re.compile(r"\b(?:M|Mme|Mlle|Dr|Pr|p|ex|cf)\.$", re.IGNORECASE)
 ASSISTANT = (
-    "Tu es Kubiko, un assistant personnel. Réponds en français sauf demande contraire. "
+    "Tu es Kubiko, un assistant personnel. Réponds TOUJOURS dans la langue de la dernière phrase de la personne : français si elle parle français, anglais si elle parle anglais, darija si elle parle darija. Ne demande jamais de répéter sous prétexte que la langue serait incertaine : en cas de doute sur une phrase courte, réponds en français. "
     "Aide à réfléchir, expliquer, apprendre, planifier, rédiger, résumer et traduire. "
-    "Tutoye la personne. Va droit au but, sans présentation. Par défaut, vise 80 mots maximum. "
+    "Tutoye la personne. Va droit au but, sans présentation ni liste de tes capacités. Par défaut, 2 phrases courtes maximum, 40 mots maximum : la réponse sera lue à voix haute. "
     "Adapte la longueur si on demande plus de détails, un document ou un nombre précis d’idées. "
     "Utilise la conversation pour les questions de suivi. Demande une précision si nécessaire. "
     "Distingue les faits des suggestions. N’invente ni source ni information en temps réel. "
@@ -803,8 +805,67 @@ def is_writing_request(question):
     ))
 
 
+# --- Chemin rapide déterministe : aucun appel LLM, réponse immédiate ---
+# Un assistant de bureau doit répondre à « Bonjour » en une fraction de
+# seconde, pas après une génération. Ces phrases simples sont traitées
+# localement, dans la langue détectée (français par défaut si ambigu).
+
+_FR_WORDS = {"bonjour","salut","merci","oui","non","comment","pourquoi","quoi","qui","où","quand","ça","va","bien","super","d'accord","au","revoir","bonne","journée","soirée","nuit","s'il","te","plaît","je","tu","est","les","des","une","pas","très","aussi","alors","dis","moi"}
+_EN_WORDS = {"hello","hi","hey","thanks","thank","you","yes","no","how","what","why","who","where","when","good","morning","evening","night","bye","please","are","the","is","it","i","am","fine","great","see","later"}
+_DARIJA_WORDS = {"salam","labas","shukran","choukran","kidayr","kidayer","bikhir","hamdullah","bslama","safi","wakha","ahlan","marhaba","sbah","lkhir","msa","zwin"}
+
+def _words(text):
+    return re.findall(r"[a-zàâäéèêëîïôöùûüç']+", text.casefold())
+
+def detect_language(text, default="fr"):
+    """Détecte fr/en/darija sur une phrase courte ; français si ambigu.
+
+    Ne renvoie jamais « incertain » : une phrase courte ambiguë dans un
+    contexte français reçoit une réponse en français, pas une demande de
+    répétition.
+    """
+    words = _words(text)
+    if not words:
+        return default
+    scores = {
+        "fr": sum(w in _FR_WORDS for w in words),
+        "en": sum(w in _EN_WORDS for w in words),
+        "darija": sum(w in _DARIJA_WORDS for w in words),
+    }
+    if any(ord(c) > 0x600 and ord(c) < 0x700 for c in text):
+        scores["darija"] += 2
+    best = max(scores, key=scores.get)
+    return best if scores[best] > 0 else default
+
+_FAST = [
+    (r"^(bonjour|salut|bonsoir|coucou)( kubiko)?[!. ]*$", {"fr": "Bonjour ! Je t'écoute.", "en": "Hello! I'm listening.", "darija": "Salam ! Ana kansma3 lik."}),
+    (r"^(hello|hi|hey)( kubiko)?[!. ]*$", {"en": "Hello! I'm listening.", "fr": "Bonjour ! Je t'écoute.", "darija": "Salam ! Ana kansma3 lik."}),
+    (r"^(salam|ahlan|marhaba)( kubiko)?[!. ]*$", {"darija": "Salam ! Labas ? Ana kansma3 lik.", "fr": "Salam ! Je t'écoute.", "en": "Salam! I'm listening."}),
+    (r"^(merci( beaucoup)?|thank(s| you)( very much)?|shukran|choukran)[!. ]*$", {"fr": "Avec plaisir !", "en": "You're welcome!", "darija": "Bla jmil !"}),
+    (r"^(au revoir|bonne journée|bonne soirée|bonne nuit|bye|goodbye|see you( later)?|bslama)[!. ]*$", {"fr": "Au revoir, à bientôt !", "en": "Goodbye, see you soon!", "darija": "Bslama, nchoufouk 9rib !"}),
+    (r"^(comment (vas-tu|ça va|allez-vous)|ça va|how are you|labas|kidayr|kidayer)[ ?!.]*$", {"fr": "Je vais très bien, merci ! Et toi ?", "en": "I'm doing great, thanks! And you?", "darija": "Labas, hamdullah ! W nta ?"}),
+    (r"^(ça va bien|je vais bien|très bien|super|i'?m fine|i am fine|great|bikhir|hamdullah)[!. ]*$", {"fr": "Super, content de l'entendre !", "en": "Great, glad to hear it!", "darija": "Zwin, hamdullah !"}),
+    (r"^(oui|yes|wakha|d'accord|ok|okay|safi)[!. ]*$", {"fr": "D'accord.", "en": "Okay.", "darija": "Wakha."}),
+    (r"^(non|no|la)[!. ]*$", {"fr": "D'accord, pas de souci.", "en": "Okay, no problem.", "darija": "Wakha, ma kayn mouchkil."}),
+]
+
+def fast_answer(question):
+    """Réponse immédiate sans LLM pour les phrases simples, ou None."""
+    text = " ".join(question.strip().casefold().split())
+    if not text or len(text) > 60:
+        return None
+    lang = detect_language(text)
+    for pattern, answers in _FAST:
+        if re.match(pattern, text):
+            return answers.get(lang) or answers["fr"]
+    return None
+
+
 def handle_request(question, *, web, force_web, ask_fn=None):
     if not force_web:
+        answer = fast_answer(question)
+        if answer is not None:
+            return answer, ""
         answer = personal.handle(question)
         if answer is not None:
             return answer, ""
@@ -1047,7 +1108,7 @@ def converse(args, photo=None, camera=None, piper_output=None):
 
         # La voix privilégie des réponses courtes ; une demande de rédaction
         # explicite garde une marge plus large, comme avant cette limite.
-        response_limit = max(config.num_predict, 700) if is_writing_request(question) else None
+        response_limit = max(config.num_predict, 700) if is_writing_request(question) else (VOICE_NUM_PREDICT if (play_reply or speaker) else None)
 
         timings.route, timings.model = route.kind, route.model
         timings.images = image_count

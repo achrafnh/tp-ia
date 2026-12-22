@@ -32,7 +32,7 @@ class ConfigTests(unittest.TestCase):
     def test_defaults_keep_gemma_for_both_routes(self):
         config = kubiko.resolve_config({})
         self.assertEqual(config.text_model, "gemma3:4b")
-        self.assertEqual(config.vision_model, "gemma3:4b")
+        self.assertEqual(config.vision_model, "qwen3-vl:2b-instruct")  # défaut benchmark 22/12/2026
         self.assertEqual(config.num_ctx, kubiko.DEFAULT_NUM_CTX)
         self.assertEqual(config.num_predict, kubiko.DEFAULT_NUM_PREDICT)
         self.assertEqual(config.keep_alive, kubiko.DEFAULT_KEEP_ALIVE)
