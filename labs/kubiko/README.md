@@ -210,6 +210,13 @@ KUBIKO_DEBUG=1 KUBIKO_TIMINGS_JSONL=timings.jsonl \
 - **`systemctl … ollama.service not found`** : normal en installation snap, utilise `snap run ollama …`.
 - **Modèle absent** : `snap run ollama list`, puis `pull` manuel du tag exact. Rien n'est téléchargé automatiquement.
 - **Réponse lente malgré le benchmark** : regarde les `Timings` — transcription, premier token ou première clause ? Une réponse longue coûte cher en CPU : c'est pour ça que le mode voix est limité à 80 tokens.
+- **Vision lente ou refus « je ne peux pas prendre de photo »** (constaté le 22/12/2026 : 22 s en webcam pleine résolution, contre ~0,10 s de premier texte au benchmark sur petite image) : corrigé dans le code — image redimensionnée à 640 px / JPEG 80 avant envoi, contexte vision 4096, 64 tokens max, modèles pré-chargés au démarrage, consigne de description directe et refus filtré (relance puis demande de rapprocher, jamais lu à voix haute). Qwen3-VL 2B reste le défaut vision mesuré ; `llama3.2-vision` (11B) serait plus lourd sur CPU, pas plus rapide. **Repli mesuré si Qwen reste lent ou refuse après correction** : Gemma, déjà installé, en vision le temps d'un test comparatif (premier texte ~0,24 s au benchmark) —
+
+```bash
+KUBIKO_DEBUG=1 KUBIKO_VISION_MODEL=gemma3:4b ~/kubiko-micro/.venv/bin/python kubiko.py --micro --piper reponse.wav --play
+```
+
+  Ne change le défaut qu'après mesure des deux sur la même phrase webcam.
 - **Micro/Piper** : `which arecord paplay`, venv `~/kubiko-micro/.venv`, voix dans `~/kubiko-voix`. Sans micro, tape les questions : routes et chemin rapide restent testables.
 - **CPU seulement** : constaté le 22/12/2026. L'activation GPU (Vulkan/ROCm) est un chantier séparé, pas un réglage à improviser pendant un benchmark.
 

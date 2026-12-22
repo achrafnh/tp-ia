@@ -35,6 +35,13 @@ DEFAULT_NUM_CTX = 8192
 DEFAULT_NUM_PREDICT = 96  # réponses vocales courtes par défaut (premier mot rapide)
 VOICE_NUM_PREDICT = 80
 DEFAULT_KEEP_ALIVE = "10m"
+# Vision rapide sur CPU : petite image, petit contexte, réponse courte.
+# Une frame webcam pleine résolution + num_ctx 8192 a coûté 22 s le 22/12/2026,
+# alors que le benchmark sur petite image donnait ~0,10 s de premier texte.
+VISION_NUM_CTX = 4096
+VISION_NUM_PREDICT = 64
+MAX_IMAGE_WIDTH = 640
+JPEG_QUALITY = 80
 
 
 @dataclass(frozen=True)
@@ -119,9 +126,124 @@ ASSISTANT = (
     "une action, enregistré un élément ou envoyé un message. Pour un envoi, prépare un brouillon."
 )
 VISION = (
-    "Pour les questions visuelles, réponds en deux phrases en t'appuyant sur la dernière image "
-    "et la conversation. Si l'objet n'est pas identifiable, demande une meilleure vue."
+    "La photo est DÉJÀ capturée et jointe à ce message : tu la vois. Décris directement "
+    "ce qu'elle montre, en deux phrases courtes maximum, dans la langue de la personne. "
+    "Ne dis JAMAIS que tu ne peux pas prendre de photo, que tu n'as pas accès à la caméra, "
+    "ou que tu ne peux pas voir d'image : c'est faux ici. Ne demande jamais à la personne "
+    "de décrire ce qu'elle voit. Si c'est flou ou illisible, dis-le en une phrase et "
+    "demande de rapprocher l'objet de la caméra."
 )
+
+
+def vision_user_prompt(question):
+    """Reformule une demande visuelle en consigne de description directe.
+
+    Envoyer la question brute (« Tu veux prendre une photo de moi ? ») pousse le
+    modèle vision à refuser (« je ne peux pas prendre de photo ») alors que la
+    photo capturée est déjà jointe. On lui dit donc quoi faire de l'image.
+    """
+    return (
+        "Voici la photo que je viens de prendre avec la caméra, elle est jointe. "
+        "Décris directement ce que tu vois dessus, en deux phrases courtes, "
+        "dans ma langue. "
+        f"Ma demande : « {question.strip()} » "
+        "Réponds à ma demande en regardant la photo, sans dire que tu ne peux "
+        "pas prendre de photo et sans me demander de décrire."
+    )
+
+
+_VISION_REFUSAL = re.compile(
+    r"je ne peux pas (?:prendre|faire|capturer) (?:de |une |des )?photo"
+    r"|je n['’]ai pas accès à (?:la |ta |votre )?caméra"
+    r"|je ne peux pas (?:voir|regarder) (?:d['’]image|de photo|la caméra)"
+    r"|tu veux me dire ce que tu (?:voyais|vois)"
+    r"|i (?:can['’]t|cannot) (?:take|capture) (?:a |photos?)"
+    r"|i don['’]t have access to (?:the |your )?camera",
+    re.IGNORECASE,
+)
+
+
+def is_vision_refusal(answer):
+    """Refus type « je ne peux pas prendre de photo » : jamais lu à voix haute."""
+    return bool(answer and _VISION_REFUSAL.search(answer))
+
+
+VISION_FALLBACK_ANSWERS = {
+    "fr": "Je vois mal sur la photo. Rapproche-toi de la caméra et redemande-moi de regarder.",
+    "en": "I can't see well in that photo. Move closer to the camera and ask me to look again.",
+    "darija": "Ma banch liya mzyan f tsawra. Qarreb l'camera w 3awed qoul liya nchouf.",
+}
+
+
+def ask_vision_guarded(messages, ask_once, question):
+    """Appelle le modèle vision en filtrant les refus de prise de photo.
+
+    ``ask_once(messages) -> str``. Si la réponse est un refus, on relance une
+    fois avec une consigne de description encore plus directe ; si le refus
+    persiste, on remplace par une demande de rapprocher, dans la langue de la
+    personne. Le refus brut n'est jamais renvoyé (donc jamais prononcé).
+    """
+    answer = ask_once(messages)
+    if not is_vision_refusal(answer):
+        return answer
+    retry = [dict(message) for message in messages]
+    for message in reversed(retry):
+        if message.get("role") == "user":
+            message["content"] = (
+                "Regarde la photo jointe et décris-la directement, en deux "
+                "phrases courtes, dans ma langue. Commence par ce que tu vois."
+            )
+            break
+    answer = ask_once(retry)
+    if is_vision_refusal(answer):
+        return VISION_FALLBACK_ANSWERS.get(
+            detect_language(question), VISION_FALLBACK_ANSWERS["fr"])
+    return answer
+
+
+def shrink_image_bytes(data, max_width=MAX_IMAGE_WIDTH, quality=JPEG_QUALITY):
+    """Redimensionne une image à ``max_width`` px max et la ré-encode en JPEG.
+
+    C'est le levier latence principal sur CPU : les tokens d'image coûtent le
+    pré-remplissage. Sans OpenCV ni Pillow, renvoie les octets inchangés.
+    """
+    if not data:
+        return data
+    try:
+        import cv2
+        import numpy
+    except ImportError:
+        cv2 = None
+    if cv2 is not None:
+        frame = cv2.imdecode(numpy.frombuffer(data, dtype=numpy.uint8),
+                             cv2.IMREAD_COLOR)
+        if frame is None:
+            return data
+        height, width = frame.shape[:2]
+        if width > max_width:
+            frame = cv2.resize(
+                frame, (max_width, max(1, round(height * max_width / width))),
+                interpolation=cv2.INTER_AREA)
+        ok, jpeg = cv2.imencode(
+            ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        return jpeg.tobytes() if ok else data
+    try:
+        import io
+
+        from PIL import Image
+    except ImportError:
+        return data
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image = image.convert("RGB")
+            if image.width > max_width:
+                image = image.resize(
+                    (max_width, max(1, round(image.height * max_width / image.width))))
+            buffer = io.BytesIO()
+            image.save(buffer, "JPEG", quality=quality)
+            return buffer.getvalue()
+    except Exception:
+        return data
 
 
 class OllamaError(ValueError):
@@ -323,8 +445,31 @@ def ollama_request(connection, path, body):
 _VERIFIED_LOCAL_MODELS = set()
 
 
+def warm_up_models(config):
+    """Charge texte et vision en arrière-plan pour garder les modèles chauds.
+
+    Sans ça, la première photo paie le chargement du modèle vision en plus de
+    l'inférence. Échec silencieux : Ollama éteint, la vraie question le dira.
+    """
+    def load(model, num_ctx):
+        try:
+            with closing(HTTPConnection("127.0.0.1", 11434, timeout=120)) as connection:
+                with ollama_request(connection, "/api/generate", {
+                    "model": model, "keep_alive": config.keep_alive,
+                    "options": {"num_ctx": num_ctx},
+                }) as response:
+                    response.read()
+        except Exception:
+            pass
+
+    for model, num_ctx in ((config.text_model, config.num_ctx),
+                           (config.vision_model, VISION_NUM_CTX)):
+        Thread(target=load, args=(model, num_ctx), daemon=True).start()
+
+
 def ask(messages, on_first_sentence=None, *, schema=None, on_text=None,
-        model=None, config=None, num_predict=None, on_first_token=None):
+        model=None, config=None, num_predict=None, on_first_token=None,
+        num_ctx=None):
     """Appelle Ollama en local avec le modèle de la route choisie.
 
     Sans ``model`` ni ``config``, le comportement historique est conservé :
@@ -350,7 +495,7 @@ def ask(messages, on_first_sentence=None, *, schema=None, on_text=None,
                 "messages": messages,
                 "keep_alive": config.keep_alive,
                 "options": {
-                    "num_ctx": config.num_ctx,
+                    "num_ctx": config.num_ctx if num_ctx is None else num_ctx,
                     "num_predict": config.num_predict if num_predict is None else num_predict,
                 },
             }
@@ -989,7 +1134,16 @@ def capture_webcam_frame(device=0):
             if frame is None:
                 raise CameraUnavailable(
                     "La webcam est ouverte, mais je n'ai reçu aucune image. Réessaie.")
-            ok, jpeg = cv2.imencode(".jpg", frame)
+            # La webcam peut ignorer la taille demandée et livrer du pleine
+            # résolution : on redimensionne toujours avant envoi (latence CPU).
+            height, width = frame.shape[:2]
+            if width > MAX_IMAGE_WIDTH:
+                frame = cv2.resize(
+                    frame,
+                    (MAX_IMAGE_WIDTH, max(1, round(height * MAX_IMAGE_WIDTH / width))),
+                    interpolation=cv2.INTER_AREA)
+            ok, jpeg = cv2.imencode(
+                ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
             if not ok:
                 raise CameraUnavailable("Je n'ai pas pu encoder l'image de la webcam. Réessaie.")
             return jpeg.tobytes()
@@ -1002,7 +1156,8 @@ def capture_webcam_frame(device=0):
             result = subprocess.run(
                 [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "v4l2",
                  "-video_size", "640x480", "-i", f"/dev/video{device}",
-                 "-frames:v", "1", "-y", str(target)],
+                 "-vf", f"scale='min({MAX_IMAGE_WIDTH},iw)':-2",
+                 "-q:v", "5", "-frames:v", "1", "-y", str(target)],
                 capture_output=True, timeout=10, check=False)
             if result.returncode == 0 and target.is_file() and target.stat().st_size:
                 return target.read_bytes()  # fichier temporaire supprimé avec le dossier
@@ -1110,11 +1265,21 @@ def prepare_turn(question, *, config, messages, photo=None, camera_images=(),
     if route.send_image:
         encoded = []
         if camera_images:
-            encoded = [base64.b64encode(image).decode("ascii") for image in camera_images]
+            encoded = [base64.b64encode(shrink_image_bytes(image)).decode("ascii")
+                       for image in camera_images]
         elif photo is not None:
-            encoded = [photo]
+            try:
+                raw = base64.b64decode(photo)
+            except Exception:
+                raw = b""
+            shrunk = shrink_image_bytes(raw) if raw else b""
+            encoded = [base64.b64encode(shrunk).decode("ascii")
+                       if shrunk and shrunk != raw else photo]
         if encoded:
             request_message["images"] = encoded
+            # Consigne de description directe, pas la question brute : sinon
+            # « tu veux prendre une photo de moi ? » déclenche un refus.
+            request_message["content"] = vision_user_prompt(question)
         else:
             route = Route("text", config.text_model, False, "aucune image disponible")
     if context:
@@ -1133,9 +1298,13 @@ def prepare_turn(question, *, config, messages, photo=None, camera_images=(),
             " Aucune image n’est disponible pour ce tour : dis-le brièvement et demande "
             "à la personne de montrer l’objet ou de fournir une photo, sans inventer."
         )
+    # Tour vision : historique court (pré-remplissage CPU) ; la description
+    # textuelle des tours précédents suffit comme contexte.
+    history = text_only_history(messages[-4:]) if route.kind == "vision" \
+        else text_only_history(messages)
     turn = [
         {"role": "system", "content": instructions},
-        *text_only_history(messages),
+        *history,
         request_message,
     ]
     return route, stored_message, turn
@@ -1143,6 +1312,7 @@ def prepare_turn(question, *, config, messages, photo=None, camera_images=(),
 
 def converse(args, photo=None, camera=None, piper_output=None):
     config = getattr(args, "config", None) or config_from_args(args)
+    warm_up_models(config)  # texte + vision chauds avant la première question
 
     def ask_text(messages, on_first_sentence=None, *, schema=None, on_text=None, num_predict=None):
         return ask(
@@ -1276,6 +1446,22 @@ def converse(args, photo=None, camera=None, piper_output=None):
         timings.mark("turn_start")
 
         def ask_route(messages_to_send, on_first_sentence=None, *, schema=None, on_text=None):
+            if route.kind == "vision" and route.send_image:
+                # Réponse vision courte : on la récupère entière avant de la
+                # prononcer, pour filtrer un éventuel refus de prise de photo
+                # (jamais lu à voix haute) et relancer une fois si besoin.
+                def ask_once(vision_messages):
+                    return ask(
+                        vision_messages, model=route.model, config=config,
+                        num_predict=VISION_NUM_PREDICT, num_ctx=VISION_NUM_CTX,
+                        on_first_token=lambda: timings.mark("first_token"),
+                    )
+                answer = ask_vision_guarded(messages_to_send, ask_once, question)
+                if on_text:
+                    on_text(answer)
+                if on_first_sentence:
+                    on_first_sentence(answer)
+                return answer
             return ask(
                 messages_to_send, on_first_sentence, schema=schema, on_text=on_text,
                 model=route.model, config=config, num_predict=response_limit,
