@@ -4,6 +4,8 @@
 
 Objectif : un assistant de bureau **vraiment rapide** en local. Critère principal : le délai entre la fin de parole et le premier mot entendu. Tout le reste (modèles, routes, voix) sert ce critère.
 
+**Carte DFRobot DFR1154** · [Brancher la carte en USB-C, installer le firmware et tester le micro, le haut-parleur et la caméra](firmware/README.md).
+
 ## Résultats mesurés le 22 décembre 2026 (ThinkPad d'Achraf, 100 % CPU)
 
 Machine : ThinkPad P16s Gen 4 AMD, Kubuntu, 32 Go de RAM, Ryzen AI 7 PRO 350. Ollama installé via **snap** (`snap run ollama …`), aucun service systemd. `ollama ps` : **100 % CPU** pour les trois modèles, Radeon 860M intégrée non utilisée.

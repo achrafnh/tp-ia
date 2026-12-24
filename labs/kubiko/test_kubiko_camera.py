@@ -90,7 +90,8 @@ class VisualPhrasingTest(unittest.TestCase):
         for phrase in (
             "Explique Docker en une phrase.", "Combien coûte une photo ?",
             "C'est quoi une photo ?", "Comment prendre une bonne photo ?",
-            "Montre-moi comment faire un gâteau",
+            "Montre-moi comment faire un gâteau", "Regarde comment installer Docker",
+            "Ne prends pas de photo", "N’allume pas la caméra", "Don't take a photo",
             "Quelle est l'histoire de la photographie ?",
             "Bonjour", "Quel temps fait-il ?",
         ):

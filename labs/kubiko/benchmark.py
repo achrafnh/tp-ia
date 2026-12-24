@@ -241,11 +241,13 @@ def print_report(results, prompts):
     print("\nRésultats (chauffe exclue des médianes)")
     print("Modèle | Prompt | Mesures | Erreurs | Médiane 1er texte | Médiane total | Médiane caractères")
     for row in summarize(results):
+        characters = row["median_characters"]
+        count = "—" if characters is None else f"{characters:.0f}"
         print(
             f"{row['model']} | {row['prompt_index']} | {row['runs']} | {row['errors']} | "
             f"{format_seconds(row['median_first_text_seconds'])} | "
             f"{format_seconds(row['median_total_seconds'])} | "
-            f"{'—' if row['median_characters'] is None else row['median_characters']:.0f}"
+            f"{count}"
         )
     print("\nDétail")
     for result in results:

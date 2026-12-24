@@ -2,6 +2,8 @@
 # Le cœur texte/vision n’utilise que la bibliothèque standard Python.
 faster-whisper
 numpy
+Pillow
+pyserial>=3.5
 # Optionnel, seulement pour --web :
 # beautifulsoup4
 # Pour la capture webcam sur « regarde ça » (ou ffmpeg système en repli) :

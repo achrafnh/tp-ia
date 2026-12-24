@@ -3,6 +3,7 @@
 import argparse
 import array
 import base64
+import io
 import json
 import math
 import os
@@ -25,8 +26,9 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 if __package__:
-    from . import personal
+    from . import carte, personal
 else:
+    import carte
     import personal
 
 MODEL = "gemma3:4b"  # texte : vainqueur du benchmark du 22/12/2026 sur le ThinkPad (100 % CPU)
@@ -845,6 +847,8 @@ def build_parser():
     )
     parser.add_argument("--play", action="store_true", help="Jouer le WAV avec paplay après chaque réponse")
     parser.add_argument("--micro", action="store_true", help="Enregistrer une question après Entrée et la transcrire")
+    parser.add_argument("--carte", metavar="PORT", help="Micro, caméra et haut-parleur de la DFR1154 en USB")
+    parser.add_argument("--test-carte", action="store_true", help="Avec --carte, enregistrer puis relire cinq secondes")
     parser.add_argument("--camera-live", action="store_true", help="Aperçu webcam en direct (optionnel : sans lui, « regarde ça » capture une image fraîche)")
     parser.add_argument("--no-camera", action="store_true", help="Ne jamais capturer la webcam sur une question visuelle")
     parser.add_argument("--web", action="store_true", help="Rechercher les informations publiques sur des sites officiels")
@@ -903,6 +907,26 @@ def run():
         parser.error(str(error))
     if args.web and os.environ.get("KUBIKO_OFFLINE") == "1":
         parser.error("Le lanceur hors ligne interdit --web. Lance kubiko.py directement.")
+    if args.test_carte and not args.carte:
+        parser.error("--test-carte nécessite --carte PORT")
+    if args.carte:
+        if args.camera_live or args.voix or args.play or args.images != 1:
+            parser.error("--carte utilise ses propres périphériques audio et caméra.")
+        try:
+            with carte.connect(args.carte) as board:
+                if args.test_carte:
+                    board.echo()
+                    return 0
+                if args.photo:
+                    parser.error("Avec --carte, l’image vient de la caméra embarquée.")
+                with TemporaryDirectory() as directory:
+                    output = args.piper or Path(directory) / "reponse.wav"
+                    return converse(args, board=board, piper_output=output)
+        except (ImportError, OSError, carte.BoardError, wave.Error) as error:
+            print(f"Carte USB indisponible : {error}", file=sys.stderr)
+            return 2
+    if args.camera_live and args.no_camera:
+        parser.error("--camera-live et --no-camera sont incompatibles.")
     if args.camera_live:
         if args.photo or args.voix:
             parser.error("--camera-live utilise la webcam et Piper. Retire le fichier photo ou l’option --voix.")
@@ -1082,9 +1106,19 @@ VISUAL_QUESTION = re.compile(
 )
 
 
+# Refus explicites et demandes de tutoriel, avant toute capture ou pièce jointe.
+_CAMERA_EXCLUDED = re.compile(
+    r"\b(?:pas de|sans|jamais de|aucune?)\s+(?:prendre (?:de |une )?)?(?:photo\w*|caméra|camera|webcam|image)\b"
+    r"|\b(?:ne |n['’])[^.!?]{0,32}\b(?:pas|jamais|plus)\b[^.!?]{0,45}\b(?:photo\w*|caméra|camera|webcam|image)\b"
+    r"|\b(?:prends|prenez|regarde|filme|photographie|allume|active)\S*\s+(?:pas|jamais|plus)\b"
+    r"|\b(?:don['’]t|do not|never|without)\b.{0,45}\b(?:look|photo|picture|camera|record|film)\b"
+    r"|\b(?:montre-moi|regarde) comment\b", re.I,
+)
+
+
 def is_visual_question(question):
     text = " ".join((question or "").strip().split())
-    if not text:
+    if not text or _CAMERA_EXCLUDED.search(text):
         return False
     # Question texte sur la photo (prix, définition, tutoriel) : pas de capture,
     # sauf demande visuelle forte explicite dans la même phrase.
@@ -1199,7 +1233,7 @@ def resolve_visual_images(question, *, photo=None, camera_images=(), ready_answe
     capture = capture_fn or capture_webcam_frame
     try:
         return [capture()], None
-    except CameraUnavailable:
+    except (CameraUnavailable, carte.DeviceError):
         return [], CAMERA_ERROR_ANSWERS.get(detect_language(question),
                                             CAMERA_ERROR_ANSWERS["fr"])
 
@@ -1216,7 +1250,7 @@ def choose_route(question, *, config, has_photo=False, has_camera_image=False,
                  has_visual_description=False, ready_answer=None, context="",
                  writing=False, local=False):
     """Choisit une seule route, sans second passage LLM par défaut."""
-    if ready_answer or context or writing or local:
+    if ready_answer or context or writing or local or _CAMERA_EXCLUDED.search(question):
         return Route("text", config.text_model, False, "déterministe, contexte, rédaction ou /local")
     if is_visual_question(question):
         return Route("vision", config.vision_model, True, "question visuelle explicite")
@@ -1310,7 +1344,7 @@ def prepare_turn(question, *, config, messages, photo=None, camera_images=(),
     return route, stored_message, turn
 
 
-def converse(args, photo=None, camera=None, piper_output=None):
+def converse(args, photo=None, camera=None, piper_output=None, board=None):
     config = getattr(args, "config", None) or config_from_args(args)
     warm_up_models(config)  # texte + vision chauds avant la première question
 
@@ -1324,7 +1358,7 @@ def converse(args, photo=None, camera=None, piper_output=None):
     if args.voix and not speaker:
         print("eSpeak NG absent, poursuite sans voix.", file=sys.stderr)
     run_audio = camera.run_audio if camera else subprocess.run
-    micro = args.micro or camera is not None
+    micro = args.micro or camera is not None or board is not None
     messages = []
     print("Kubiko · /aide pour les outils, /nouveau pour effacer la conversation, /quitter pour sortir.")
     if args.web:
@@ -1350,8 +1384,17 @@ def converse(args, photo=None, camera=None, piper_output=None):
             if not micro:
                 return 0
             try:
-                question, images, speech_end, timings = record_question(
-                    camera, args.images, record_config_from_args(args))
+                if board:
+                    whisper = load_whisper()
+                    print("Parle pendant cinq secondes, voyant allumé.", flush=True)
+                    recording = board.record()
+                    timings.mark("record_end")
+                    segments, _ = whisper.transcribe(io.BytesIO(recording), language="fr", vad_filter=True)
+                    question = " ".join(segment.text.strip() for segment in segments).strip()
+                    timings.mark("transcribed")
+                else:
+                    question, images, speech_end, timings = record_question(
+                        camera, args.images, record_config_from_args(args))
             except KeyboardInterrupt:
                 print()
                 return 0
@@ -1386,7 +1429,7 @@ def converse(args, photo=None, camera=None, piper_output=None):
             print(f"Outil indisponible ({error}).", file=sys.stderr)
             continue
         captured = False
-        if not camera:
+        if not camera and not (context or local or is_writing_request(question)):
             if (is_visual_question(question) and not ready_answer and photo is None
                     and not images and not getattr(args, "no_camera", False)):
                 print("📷 Je capture une image de la webcam…", flush=True)
@@ -1394,6 +1437,7 @@ def converse(args, photo=None, camera=None, piper_output=None):
             images, camera_error = resolve_visual_images(
                 question, photo=photo, camera_images=images,
                 ready_answer=ready_answer,
+                capture_fn=board.capture if board else None,
                 camera_enabled=not getattr(args, "no_camera", False))
             if camera_error:
                 print(f"📷 {camera_error}", file=sys.stderr)
@@ -1439,7 +1483,7 @@ def converse(args, photo=None, camera=None, piper_output=None):
 
         # La voix privilégie des réponses courtes ; une demande de rédaction
         # explicite garde une marge plus large, comme avant cette limite.
-        response_limit = max(config.num_predict, 700) if is_writing_request(question) else (VOICE_NUM_PREDICT if (play_reply or speaker) else None)
+        response_limit = max(config.num_predict, 700) if is_writing_request(question) else (VOICE_NUM_PREDICT if (play_reply or speaker or board) else None)
 
         timings.route, timings.model = route.kind, route.model
         timings.images = image_count
@@ -1513,6 +1557,8 @@ def converse(args, photo=None, camera=None, piper_output=None):
         if piper_output and not play_reply:
             try:
                 write_piper_wav(answer, piper_output, run_audio)
+                if board:
+                    board.play(str(piper_output))
             except (OSError, subprocess.CalledProcessError) as error:
                 print(f"Échec de la synthèse Piper ({error}).", file=sys.stderr)
                 continue
