@@ -1,6 +1,6 @@
 # Brancher Kubiko sur la DFRobot DFR1154
 
-La carte enregistre ta question, envoie une photo lorsqu’une demande visuelle est reconnue et lit la réponse. Le câble USB-C transporte les données et alimente la carte. Whisper, Ollama et Piper tournent sur le ThinkPad.
+La carte enregistre ta question, envoie une photo lorsqu’une demande visuelle est reconnue et lit la réponse. Les deux premiers essais se font en USB-C. Une fois appairée, la carte peut échanger par Wi-Fi et recevoir son alimentation depuis un chargeur USB-C. Whisper, Ollama et Piper tournent sur le ThinkPad.
 
 ## Branchement
 
@@ -18,7 +18,7 @@ Pour reproduire la compilation avec Arduino CLI et le même paquet installé, de
 arduino-cli compile --fqbn esp32:esp32:esp32s3:CDCOnBoot=cdc,USBMode=hwcdc,PSRAM=opi,FlashSize=16M firmware/kubiko_dfr1154
 ```
 
-## Vérifier le micro et le haut-parleur
+## 1. Vérifier le micro et le haut-parleur en USB
 
 Depuis la racine du dépôt, utilise le port qui correspond à ta carte. Sous Linux, un chemin dans `/dev/serial/by-id/` reste pratique si le numéro ACM change.
 
@@ -33,18 +33,34 @@ PORT=/dev/ttyACM0
 
 Parle pendant les cinq secondes où le voyant est allumé. Tu dois entendre tes propres mots sur le haut-parleur de la carte. Ce test fonctionne avant de démarrer Ollama. Si le port est occupé, ferme le moniteur série. Si le firmware est introuvable, vérifie le port et le réglage USB CDC.
 
-## Premier échange
+## 2. Vérifier la caméra en USB
 
-Avec les modèles et la voix du [TP Kubiko](../README.md) installés sur le ThinkPad :
+Vise un objet reconnaissable, puis demande une photo. Cette commande vérifie le JPEG reçu de la carte et l’enregistre dans un nouveau fichier.
 
 ```bash
-"$PYTHON" kubiko.py --carte "$PORT"
+"$PYTHON" kubiko.py --carte "$PORT" --test-camera essai-camera.jpg
+xdg-open essai-camera.jpg
 ```
 
-- Tape **Salut**. Le haut-parleur doit lire la réponse courte. Cela teste la synthèse et le transfert sans utiliser le micro.
-- Appuie sur **Entrée** puis dis **« Regarde ça »** pendant que le voyant est allumé. La carte enregistre cinq secondes. Après transcription, Kubiko demande une image JPEG de 320 × 240 à la carte et lui renvoie la réponse à lire.
-- Tape **« Et ça sert à quoi ? »** pour continuer sur la description précédente. Pour une session sans image, ajoute `--no-camera`. Pour sortir, tape `/quitter`.
+Vérifie le cadrage et la netteté. Pour dialoguer dès cette étape, lance `"$PYTHON" kubiko.py --carte "$PORT"` et tape « Regarde ça ». Le modèle vision et Piper doivent être installés pour cette conversation.
 
-Cette version utilise exclusivement le câble pour la liaison carte–PC. La lecture commence une fois le WAV Piper prêt. Les cinq secondes de prise de son et la synthèse complète entrent donc dans le délai ressenti.
+## 3. Appairer la carte au serveur IA en Wi-Fi
+
+Effectue l’appairage depuis le serveur qui exécutera Kubiko, avec la carte encore en USB. Il faut le nouveau firmware, Python 3.13 ou ultérieur avec TLS-PSK, et un Wi-Fi 2,4 GHz permettant à la carte de joindre le serveur sur le port TCP 8465. Une réservation DHCP évite de devoir refaire l’appairage après un changement d’adresse.
+
+```bash
+ip -brief -4 addr show
+IP_SERVEUR=192.168.1.120  # remplacer par l’adresse LAN du serveur
+"$PYTHON" kubiko.py --carte "$PORT" --configurer-wifi "$IP_SERVEUR"
+"$PYTHON" kubiko.py --serveur-carte "$IP_SERVEUR"
+```
+
+Saisis le nom et le mot de passe du réseau à l’invite. Kubiko crée une clé d’appairage propre à cette installation dans `~/.config/kubiko/dfr1154.key` et envoie la configuration par USB. La carte la conserve en mémoire flash. Les échanges radio utilisent TLS avec cette clé. Seul le port Kubiko doit être joignable depuis la carte, Ollama reste sur la boucle locale. [API TLS de Python](https://docs.python.org/3/library/ssl.html#ssl.SSLContext.set_psk_server_callback) · [Client TLS Espressif](https://github.com/espressif/arduino-esp32/blob/3.2.1/libraries/NetworkClientSecure/src/NetworkClientSecure.h)
+
+Quand le serveur affiche « Carte connectée », alimente la carte depuis un chargeur USB-C pour tester la reconnexion. Après le redémarrage et la connexion, appuie brièvement sur **BOOT**, puis parle pendant que le voyant est allumé. **« Salut »** teste la chaîne vocale. **« Regarde ça »** ajoute une capture de la caméra. Le serveur conserve la conversation jusqu’à la déconnexion. Ctrl+C arrête le serveur.
+
+Pour isoler un problème de Wi-Fi, tu peux aussi lancer le serveur avec `--test-carte` ou `--test-camera photo-wifi.jpg`. Il exécute alors un seul diagnostic dès la connexion de la carte et se termine. Si le serveur reste en attente, vérifie le SSID, l’IP LAN et l’accès au port 8465 depuis ce réseau. Si la clé serveur change, refais l’appairage par USB.
+
+La lecture commence une fois le WAV Piper prêt. Les cinq secondes de prise de son et la synthèse complète entrent donc dans le délai ressenti.
 
 Les affectations matérielles suivent les exemples du fabricant. [Micro et sortie I²S](https://wiki.dfrobot.com/dfr1154/docs/21377) · [Caméra](https://wiki.dfrobot.com/dfr1154/docs/21371)

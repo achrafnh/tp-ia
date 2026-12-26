@@ -26,9 +26,10 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 
 if __package__:
-    from . import carte, personal
+    from . import carte, carte_wifi, personal
 else:
     import carte
+    import carte_wifi
     import personal
 
 MODEL = "gemma3:4b"  # texte : vainqueur du benchmark du 22/12/2026 sur le ThinkPad (100 % CPU)
@@ -846,9 +847,15 @@ def build_parser():
         "--piper", type=Path, metavar="WAV", help="Enregistrer la dernière réponse en WAV avec Piper"
     )
     parser.add_argument("--play", action="store_true", help="Jouer le WAV avec paplay après chaque réponse")
+    parser.add_argument("--wake", action="store_true", help="Activation vocale WakeNet")
     parser.add_argument("--micro", action="store_true", help="Enregistrer une question après Entrée et la transcrire")
-    parser.add_argument("--carte", metavar="PORT", help="Micro, caméra et haut-parleur de la DFR1154 en USB")
-    parser.add_argument("--test-carte", action="store_true", help="Avec --carte, enregistrer puis relire cinq secondes")
+    transport = parser.add_mutually_exclusive_group()
+    transport.add_argument("--serveur-carte", metavar="IP", help="Accueillir la carte en Wi-Fi sur cette IPv4 locale, port 8465")
+    transport.add_argument("--carte", metavar="PORT", help="Micro, caméra et haut-parleur de la DFR1154 en USB")
+    diagnostic = parser.add_mutually_exclusive_group()
+    diagnostic.add_argument("--configurer-wifi", metavar="IP_SERVEUR", help="Appairer la carte en USB au serveur IA")
+    diagnostic.add_argument("--test-camera", type=Path, metavar="PHOTO.jpg", help="Enregistrer une image de contrôle de la carte")
+    diagnostic.add_argument("--test-carte", action="store_true", help="Avec --carte, enregistrer puis relire cinq secondes")
     parser.add_argument("--camera-live", action="store_true", help="Aperçu webcam en direct (optionnel : sans lui, « regarde ça » capture une image fraîche)")
     parser.add_argument("--no-camera", action="store_true", help="Ne jamais capturer la webcam sur une question visuelle")
     parser.add_argument("--web", action="store_true", help="Rechercher les informations publiques sur des sites officiels")
@@ -907,23 +914,41 @@ def run():
         parser.error(str(error))
     if args.web and os.environ.get("KUBIKO_OFFLINE") == "1":
         parser.error("Le lanceur hors ligne interdit --web. Lance kubiko.py directement.")
-    if args.test_carte and not args.carte:
-        parser.error("--test-carte nécessite --carte PORT")
-    if args.carte:
-        if args.camera_live or args.voix or args.play or args.images != 1:
-            parser.error("--carte utilise ses propres périphériques audio et caméra.")
-        try:
-            with carte.connect(args.carte) as board:
-                if args.test_carte:
-                    board.echo()
-                    return 0
-                if args.photo:
-                    parser.error("Avec --carte, l’image vient de la caméra embarquée.")
+    if args.configurer_wifi and not args.carte:
+        parser.error("--configurer-wifi nécessite --carte PORT")
+    if (args.test_carte or args.test_camera) and not (args.carte or args.serveur_carte):
+        parser.error("Le diagnostic nécessite --carte PORT ou --serveur-carte IP.")
+    if args.test_camera and args.no_camera:
+        parser.error("--test-camera et --no-camera sont incompatibles.")
+    if args.carte or args.serveur_carte:
+        if args.serveur_carte and os.environ.get("KUBIKO_OFFLINE") == "1":
+            parser.error("Lance le serveur Wi-Fi en dehors du lanceur hors ligne.")
+        if args.camera_live or args.voix or args.play or args.images != 1 or args.photo:
+            parser.error("Le mode carte utilise ses propres périphériques audio et caméra.")
+
+        def run_board(board):
+            if args.configurer_wifi:
+                carte_wifi.provision(board, args.configurer_wifi)
+                print("Configuration Wi-Fi enregistrée sur la carte.")
+            elif args.test_carte:
+                board.echo()
+            elif args.test_camera:
+                board.save_photo(args.test_camera)
+            else:
                 with TemporaryDirectory() as directory:
                     output = args.piper or Path(directory) / "reponse.wav"
                     return converse(args, board=board, piper_output=output)
-        except (ImportError, OSError, carte.BoardError, wave.Error) as error:
-            print(f"Carte USB indisponible : {error}", file=sys.stderr)
+            return 0
+
+        try:
+            if args.serveur_carte:
+                return carte_wifi.serve(args.serveur_carte, run_board)
+            with carte.connect(args.carte) as board:
+                return run_board(board)
+        except KeyboardInterrupt:
+            return 0
+        except (ImportError, OSError, ValueError, carte.BoardError, wave.Error) as error:
+            print(f"Carte indisponible : {error}", file=sys.stderr)
             return 2
     if args.camera_live and args.no_camera:
         parser.error("--camera-live et --no-camera sont incompatibles.")
@@ -1366,14 +1391,33 @@ def converse(args, photo=None, camera=None, piper_output=None, board=None):
     prompt = "Toi (Entrée pour parler) : " if micro else "Toi : "
     if camera:
         print("Appuie sur Entrée pour parler. Échap dans l’aperçu ou Ctrl+D dans le terminal ferme la webcam.")
+    elif isinstance(board, carte_wifi.WirelessBoard):
+        print("Prêt. Appuie sur BOOT pour enregistrer une question.", flush=True)
     elif micro:
         print("Appuie sur Entrée sans rien taper pour parler. Tu peux aussi écrire ta question. Ctrl+D pour quitter.")
     else:
         print("Tape une question, ou Entrée pour quitter.")
     play_reply = piper_output and (args.play or camera)
+    if getattr(args, "wake", False) and board:
+        load_whisper()
+
     while not camera or not camera.closed:
         try:
-            question = input(prompt).strip()
+            if getattr(args, "wake", False) and board:
+                question = board.wait_for_wake()
+
+                if piper_output:
+                    write_piper_wav(
+                        "Oui, je t'écoute.",
+                        piper_output,
+                        run_audio
+                    )
+                    board.play(str(piper_output))
+
+            elif isinstance(board, carte_wifi.WirelessBoard):
+                question = board.wait_for_button()
+            else:
+                question = input(prompt).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             return 0
@@ -1389,7 +1433,31 @@ def converse(args, photo=None, camera=None, piper_output=None, board=None):
                     print("Parle pendant cinq secondes, voyant allumé.", flush=True)
                     recording = board.record()
                     timings.mark("record_end")
-                    segments, _ = whisper.transcribe(io.BytesIO(recording), language="fr", vad_filter=True)
+                    import numpy as np
+
+                    with wave.open(io.BytesIO(recording), "rb") as audio:
+                        if (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()) != (16000, 1, 2):
+                            raise ValueError("Format audio incompatible avec Whisper")
+
+                        samples = np.frombuffer(
+                            audio.readframes(audio.getnframes()),
+                            dtype="<i2"
+                        ).astype(np.float32)
+
+                    samples /= 32768.0
+
+                    peak = np.max(np.abs(samples)) if samples.size else 0
+
+                    if peak > 0.001:
+                        samples *= min(0.95 / peak, 20.0)
+
+                    print(f"Niveau microphone : {peak * 100:.2f}%")
+
+                    segments, _ = whisper.transcribe(
+                        samples,
+                        language="fr",
+                        vad_filter=True
+                    )
                     question = " ".join(segment.text.strip() for segment in segments).strip()
                     timings.mark("transcribed")
                 else:

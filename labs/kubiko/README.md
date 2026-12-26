@@ -4,7 +4,7 @@
 
 Objectif : un assistant de bureau **vraiment rapide** en local. Critère principal : le délai entre la fin de parole et le premier mot entendu. Tout le reste (modèles, routes, voix) sert ce critère.
 
-**Carte DFRobot DFR1154** · [Brancher la carte en USB-C, installer le firmware et tester le micro, le haut-parleur et la caméra](firmware/README.md).
+**Carte DFRobot DFR1154** · [Tester le son et la caméra en USB-C, puis connecter la carte au serveur IA en Wi-Fi](firmware/README.md).
 
 ## Résultats mesurés le 22 décembre 2026 (ThinkPad d'Achraf, 100 % CPU)
 

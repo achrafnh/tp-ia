@@ -23,24 +23,84 @@ class Board:
         self.port.write((command + "\n").encode("ascii"))
 
     def line(self):
-        line = self.port.read_until(b"\n", 96)
-        if not line.endswith(b"\n"):
-            raise BoardError("Réponse USB incomplète. Reconnecte la carte.")
-        text = line.strip().decode("ascii", errors="replace")
-        if text.startswith("ERR "):
-            raise DeviceError(text)
-        return text
+        import re
+        import time
+
+        deadline = time.monotonic() + 30
+
+        while time.monotonic() < deadline:
+            raw = self.port.read_until(b"\n", 1024)
+
+            if not raw:
+                raise BoardError("Timeout ESP32")
+
+            if not raw.startswith(b"NEXT "):
+                print(f"[SERIAL RX] {raw[:200]!r}", flush=True)
+
+            if not raw.endswith(b"\n"):
+                raise BoardError("Trame serie incomplete")
+
+            text = raw.decode("ascii", errors="replace").strip()
+
+            if not text:
+                continue
+
+            if re.match(r"^[EWIDV]\s+\(\d+\)", text):
+                continue
+
+            if text.startswith("ERR "):
+                raise DeviceError(text)
+
+            return text
+
+        raise BoardError("Timeout protocole ESP32")
 
     def blob(self, command, limit):
         self.command(command)
         header = self.line()
         prefix, _, size = header.partition(" ")
         if prefix != "DATA" or not size.isdecimal() or not 0 < int(size) <= limit:
-            raise BoardError(f"En-tête USB inattendu : {header!r}")
+            raise BoardError(f"En-tête inattendu : {header!r}")
         data = self.port.read(int(size))
         if len(data) != int(size):
-            raise BoardError("Transfert USB interrompu.")
+            raise BoardError("Transfert interrompu.")
         return data
+
+
+    def wait_for_wake(self):
+        previous_timeout = self.port.timeout
+        self.port.timeout = 1
+        pending = bytearray()
+
+        try:
+            self.command("WAKE")
+            print("Kubiko en veille : dis Hi ESP...", flush=True)
+
+            while True:
+                raw = self.port.readline()
+
+                if not raw:
+                    continue
+
+                pending.extend(raw)
+
+                if not raw.endswith(b"\n"):
+                    continue
+
+                response = pending.decode(
+                    "ascii", errors="replace"
+                ).strip()
+                pending.clear()
+
+                if response.startswith("ERR "):
+                    raise BoardError(response)
+
+                if response == "TALK":
+                    print("Activation detectee !", flush=True)
+                    return ""
+
+        finally:
+            self.port.timeout = previous_timeout
 
     def record(self):
         return self.blob("REC", 200_000)
@@ -48,7 +108,51 @@ class Board:
     def capture(self):
         return self.blob("PHOTO", 512_000)
 
+    def save_photo(self, path):
+        from PIL import Image
+
+        data = self.capture()
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format != "JPEG":
+                raise BoardError("La caméra doit fournir un JPEG.")
+            image.load()
+            width, height = image.size
+        with path.open("xb") as out:
+            out.write(data)
+        print(f"Image reçue : {width} × {height} pixels, {path}")
+
     def play(self, wav):
+        import numpy as np
+
+        # Kubiko : normalisation automatique du volume
+        with wave.open(wav, "rb") as source:
+            params = source.getparams()
+
+            if (source.getnchannels(), source.getsampwidth()) != (1, 2):
+                raise BoardError("WAV PCM mono 16 bits requis.")
+
+            samples = np.frombuffer(
+                source.readframes(source.getnframes()),
+                dtype="<i2"
+            ).astype(np.float32)
+
+        if samples.size:
+            samples -= samples.mean()
+            peak = np.max(np.abs(samples))
+
+            if peak >= 32:
+                gain = 32767.0 / peak
+                samples = np.clip(samples * gain, -32768, 32767)
+
+        normalized = io.BytesIO()
+
+        with wave.open(normalized, "wb") as output:
+            output.setparams(params)
+            output.writeframes(samples.astype("<i2").tobytes())
+
+        normalized.seek(0)
+        wav = normalized
+
         with wave.open(wav, "rb") as audio:
             if (audio.getnchannels(), audio.getsampwidth()) != (1, 2):
                 raise BoardError("La carte attend un WAV PCM mono 16 bits.")
@@ -60,7 +164,7 @@ class Board:
             while size:
                 count = min(CHUNK, size)
                 if self.line() != f"NEXT {count}":
-                    raise BoardError("Bloc audio USB inattendu.")
+                    raise BoardError("Bloc audio inattendu.")
                 data = audio.readframes(count // 2)
                 if len(data) != count:
                     raise BoardError("WAV tronqué.")

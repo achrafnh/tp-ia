@@ -16,7 +16,7 @@ KUBIKO_DEBUG=1 ~/kubiko-micro/.venv/bin/python kubiko.py --micro --piper reponse
 
 Au prompt, **Entrée** pour parler après le bip ; l'enregistrement s'arrête après 800 ms de silence. **Ctrl+C** interrompt, **Ctrl+D** ferme.
 
-**Carte DFRobot DFR1154** · [Brancher la carte en USB-C, installer le firmware et tester le micro, le haut-parleur et la caméra](labs/kubiko/firmware/README.md).
+**Carte DFRobot DFR1154** · [Tester le son et la caméra en USB-C, puis connecter la carte au serveur IA en Wi-Fi](labs/kubiko/firmware/README.md).
 
 ### Tester, dans l'ordre
 
